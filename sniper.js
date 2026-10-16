@@ -4,10 +4,13 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
-const { makeClient, sleep, dmy, mins, stamp, BASE, LOC, AREAS, UA, CARD_ID, CARDS, DEFAULT_CARD } = require('./lib/client');
+const { makeClient, onRequest, sleep, dmy, mins, stamp, BASE, LOC, AREAS, UA, CARD_ID, CARDS, DEFAULT_CARD } = require('./lib/client');
 const { openSession, getExcludedDays, getSlots, xhrHeaders, reservationCodes } = require('./lib/site');
 const { tg, resolveChat, drainUpdates } = require('./lib/telegram');
 const { withStickySession } = require('./lib/proxy');
+const health = require('./lib/health');
+
+onRequest(health.record);
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -52,6 +55,26 @@ const MAX_QUICK_RENEWALS = 5;
 const MAX_REHOLDS = 2;
 const REHOLD_SPACING_MS = 25e3;
 const QUICK_RETRIES = 2;
+// The re-hold's first steps only read (cart page, spare seats), so they can give up much
+// sooner than the usual 30s: the cart check took 1.4s median, 5.9s p99, 20s at worst
+// (136 in-place re-holds, 2026-10-16). Two 30s timeouts ate most of the 2-minute margin
+// before the hold ran out on 2026-10-16 10:14.
+const CHECK_TIMEOUT_MS = 12e3;
+// While the site itself is failing, freeing the seats for a hand-over is the riskiest
+// move: the release can go through while the new bookings fail. So the quick way (which
+// frees nothing until the site has answered) is retried until the hold is this close to
+// expiring. With a ready team the hand-over takes 1-2 s; without one, sessions have to
+// be opened first, which is cut off 45 s before expiry.
+const OUTAGE_FLOOR_TEAM_MS = 30e3;
+const OUTAGE_FLOOR_MS = 75e3;
+// A booking that failed while the site was failing may still have booked the seats.
+// When that session's cart cannot be read either, the session is not closed blind (its
+// seats would stay locked for everyone, us included, until they expire): its cart is
+// read again every 10 s until the site answers, and whatever it holds is freed for the
+// hunt. A hold lives 15 min, so that is how long it is worth trying.
+const SUSPECT_KEEP_MS = HOLD_TTL_MS;
+const SETTLE_EVERY_MS = 10e3;
+const MAX_UNSETTLED = 40;
 
 // The card a job targets, resolved to its config. Anything without a card (old saved jobs,
 // ad-hoc sessions) falls back to the default card, so existing holds behave unchanged.
@@ -466,9 +489,21 @@ async function newSession(qty, { direct = false, card = CARDS[DEFAULT_CARD], own
     };
   } catch (e) {
     client.close();
-    if (proxyUrl && ++S.proxyFails >= 5) proxyDown('5 sessions in a row failed through it');
+    if (proxyUrl && blameProxy(e) && ++S.proxyFails >= 5) proxyDown('5 sessions in a row failed through it');
     throw e;
   }
+}
+
+// Whether a session that failed through the proxy says anything about the proxy. An
+// answer from the site (a 502 included) proves the proxy carried the request; a timeout
+// or dropped connection only counts while requests from the server's own IP are fine,
+// since otherwise the site is down for everyone (2026-10-16 10:14: the site's 502s
+// switched every hunt to the server IP for 5 minutes).
+function blameProxy(e) {
+  const m = errText(e);
+  if (health.isProxyError(m)) return true;
+  if (health.isSiteAnswer(m)) return false;
+  return !health.directFailing();
 }
 
 const stripTags = (h) => h.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -617,19 +652,51 @@ async function startJob(date, clSlot, qty, cardKey = DEFAULT_CARD) {
 }
 
 // Closes a session. After failed requests it may hold seats nobody knows about, so the
-// cart page is checked first and anything found there is freed.
+// cart page is checked first and anything found there is freed. If the site cannot
+// answer that check, the check is repeated in the background until it can.
+// (Re-sending a booking on a session that already holds seats books more of them, which
+// the reply does not show: measured 2026-10-16, three sends of 2 locked 6 seats while
+// every reply listed only the first code. So a dropped session is never booked on
+// again, only checked until the site can answer.)
 async function dropSession(sess, suspect) {
-  if (suspect) {
-    try {
-      const r = await sess.client.http('GET', CHECKOUT_URL);
-      const codes = r.status === 200 ? [...new Set(r.text.match(/\bRS[A-Z]{2}\d{6,}[A-Z]\b/g) || [])] : [];
-      if (codes.length) {
-        log(`🧹 Freed seats left behind by a failed request (${codes.join(', ')})`);
-        await deleteCodes(sess, codes);
-      }
-    } catch {}
+  if (suspect && !(await freeLeftovers(sess)) && unsettled.size < MAX_UNSETTLED) {
+    settleLater(sess);
+    return;
   }
   sess.client.close();
+}
+
+// Frees whatever the session's cart still holds. False if the site could not say yet
+// (a proxy refusing the tunnel is not the site, and waiting will not fix it).
+async function freeLeftovers(sess) {
+  let r;
+  try { r = await sess.client.http('GET', CHECKOUT_URL); } catch (e) { return !health.isOutageError(e); }
+  if (r.status >= 500) return false;
+  const codes = r.status === 200 ? [...new Set(r.text.match(/\bRS[A-Z]{2}\d{6,}[A-Z]\b/g) || [])] : [];
+  if (codes.length) {
+    log(`🧹 Freed seats left behind by a failed request (${codes.join(', ')})`);
+    await deleteCodes(sess, codes);
+  }
+  return true;
+}
+
+const unsettled = new Set();
+function settleLater(sess) {
+  unsettled.add(sess);
+  const until = Date.now() + SUSPECT_KEEP_MS;
+  (async () => {
+    while (Date.now() < until && !S.stopping) {
+      await sleep(SETTLE_EVERY_MS);
+      // (Reading a cart that holds only an unfinished booking also frees that booking.)
+      if (await freeLeftovers(sess)) {
+        log('🧹 The site answers again: cleared a session whose booking had failed');
+        return;
+      }
+    }
+  })().catch(() => {}).finally(() => {
+    unsettled.delete(sess);
+    sess.client.close();
+  });
 }
 
 // Starts the workers that hammer the Colosseo slot; bumping job.gen stops them.
@@ -933,8 +1000,8 @@ async function setPax(sess, n) {
   if (r.status !== 302) throw new Error(`set_pax answered HTTP ${r.status}`);
 }
 
-async function cartInfo(sess) {
-  const r = await sess.client.http('GET', CHECKOUT_URL);
+async function cartInfo(sess, { timeout } = {}) {
+  const r = await sess.client.http('GET', CHECKOUT_URL, { timeout });
   if (cartIsEmpty(r)) throw new Error('the cart is empty');
   if (r.status !== 200 || !r.text.includes('/vouchers/pay')) throw new Error(`cart page answered HTTP ${r.status}`);
   const text = stripTags(r.text);
@@ -947,17 +1014,18 @@ async function cartInfo(sess) {
 
 // Removes people that are announced but not booked, judged from the cart page itself.
 // Call it inside withCart.
-async function cleanCart(job) {
+// `timeout` applies to the cart page reads only (they change nothing).
+async function cleanCart(job, { timeout } = {}) {
   if (!job.client) return null;
   const sess = { client: job.client, csrf: job.csrf, card: cardOf(job) };
-  let info = await cartInfo(sess);
+  let info = await cartInfo(sess, { timeout });
   const extra = info.people - job.have;
   if (extra > 0) {
     const r = await sess.client.http('POST', `${BASE}/${LOC}/vouchers/delete_item`, {
       form: { utf8: '✓', authenticity_token: sess.csrf, code: cardOf(job).code, qta: extra },
     });
     if (r.status !== 302) throw new Error(`delete_item answered HTTP ${r.status}`);
-    info = await cartInfo(sess);
+    info = await cartInfo(sess, { timeout });
   }
   job.pending = 0;
   return info;
@@ -1041,12 +1109,16 @@ async function partialScout(job, gen, { max, firstDelay = PROBE_MS, partialOnly 
     if (!k || (partialOnly && k >= max) || !mine()) continue;
     log(`🔎 ${jobName(job)}: ${k} seat(s) free right now — taking them`);
     let sess = null;
+    // A failed booking may have booked anyway: such a session is checked before it goes.
+    let suspect = false;
     try {
       sess = await newSession(k, { card: cardOf(job), owner: job.id });
       await acquire();
       let r;
       const t0 = Date.now();
+      suspect = true;
       try { r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, k); } finally { release(); }
+      suspect = !r.ok;
       if (!r.codes.length) continue;
       if (!mine()) { await deleteCodes(sess, r.codes); continue; }
       job.state = 'securing';
@@ -1058,7 +1130,10 @@ async function partialScout(job, gen, { max, firstDelay = PROBE_MS, partialOnly 
     } catch (e) {
       noteError(e);
     } finally {
-      if (sess) sess.client.close();
+      if (sess) {
+        if (suspect) dropSession(sess, true).catch(() => {});
+        else sess.client.close();
+      }
     }
   }
 }
@@ -1198,7 +1273,10 @@ async function keepAlive(job) {
     if (job.state !== 'held' || job.paying || S.stopping) return;
     // Re-holds in one session get slower each round (15s grows to 90s within about ten
     // rounds, measured), so the cart moves to a fresh session before that matters.
-    if (job.renewals >= MAX_QUICK_RENEWALS) {
+    // (Not while the site is failing: the move frees the seats for a hand-over. The quick
+    // re-hold below frees nothing until the site has answered.)
+    const siteFailing = ['down', 'slow'].includes(health.siteState());
+    if (job.renewals >= MAX_QUICK_RENEWALS && !siteFailing) {
       log(`🔁 ${jobName(job)}: ${job.renewals} quick re-holds on this session — moving to a fresh one`);
       await swapToFreshSessions(job);
       return;
@@ -1225,13 +1303,20 @@ async function keepAlive(job) {
       // Nothing was released: the old hold is intact. Trying the quick way again is far
       // safer than the fresh-session swap, which frees every seat and must win them back.
       const left = HOLD_TTL_MS - (Date.now() - job.heldAt);
-      if ((job.quickRetries || 0) < QUICK_RETRIES && left > 75e3 && !/more than one batch/.test(errText(res.error))) {
+      const why = errText(res.error);
+      // The site itself failing: keep the seats where they are and keep asking, up to the
+      // last safe moment, instead of freeing them while the site cannot book them again.
+      const outage = health.isOutageError(why);
+      const tries = outage ? Infinity : QUICK_RETRIES;
+      const floor = outage ? (teamReady(job) ? OUTAGE_FLOOR_TEAM_MS : OUTAGE_FLOOR_MS) : 75e3;
+      if ((job.quickRetries || 0) < tries && left > floor && !/more than one batch/.test(why)) {
         job.quickRetries = (job.quickRetries || 0) + 1;
-        log(`⚠️ ${jobName(job)}: quick re-hold not possible (${errText(res.error)}) — nothing was released, trying again in 5s`);
+        log(`⚠️ ${jobName(job)}: quick re-hold not possible (${why}) — nothing was released, trying again in 5s` +
+          `${outage ? ` (site failing, ${Math.round(left / 1000)}s left on the hold)` : ''}`);
         scheduleKeepAlive(job, 5000);
         return;
       }
-      log(`⚠️ ${jobName(job)}: quick re-hold not possible (${errText(res.error)}) — using fresh sessions`);
+      log(`⚠️ ${jobName(job)}: quick re-hold not possible (${why}) — using fresh sessions`);
       await swapToFreshSessions(job);
       return;
     }
@@ -1297,14 +1382,15 @@ async function renewInPlace(job, { inPlace = true } = {}) {
     const mark = (name) => { marks.push(`${name} ${Date.now() - last}ms`); last = Date.now(); };
     const steps = () => marks.join(', ');
     try {
-      let before = await cleanCart(job);
+      // Nothing is released before the spare-seat check, so these reads may give up early.
+      let before = await cleanCart(job, { timeout: CHECK_TIMEOUT_MS });
       // Codes the bot did not book (a late reply, a half-finished earlier attempt) would
       // be mistaken for the new batch and wreck the re-hold, so they go first.
       const unknown = before ? before.codes.filter((c) => !old.includes(c)) : [];
       if (unknown.length) {
         log(`   ${jobName(job)}: the cart holds codes the bot did not book (${unknown.join(', ')}) — releasing them first`);
         await deleteCodes(sess, unknown);
-        before = await cleanCart(job);
+        before = await cleanCart(job, { timeout: CHECK_TIMEOUT_MS });
       }
       mark('check');
       if (!before || before.people !== n || !old.every((c) => before.codes.includes(c))
@@ -1313,8 +1399,16 @@ async function renewInPlace(job, { inPlace = true } = {}) {
       }
       // One question to the site says whether the slot has n spare seats. Without them
       // the leapfrog cannot work, and trying it anyway costs five requests.
-      const spare = await withScout(cardOf(job).key, (c, csrf) => getSlots(c, csrf, cardOf(job).res, job.date, n))
-        .then((slots) => slots.some((x) => x.time === job.clSlot.time), () => false);
+      // The site failing is a reason to stop here, with nothing released yet, rather than
+      // to assume there are no spare seats and go on to free the cart.
+      const spare = await Promise.race([
+        withScout(cardOf(job).key, (c, csrf) => getSlots(c, csrf, cardOf(job).res, job.date, n))
+          .then((slots) => slots.some((x) => x.time === job.clSlot.time)),
+        sleep(CHECK_TIMEOUT_MS).then(() => { throw new Error('the spare-seat check timed out'); }),
+      ]).catch((e) => {
+        if (health.isOutageError(e)) throw e;
+        return false;
+      });
       mark('spare?');
       // No spare seats and a team is ready: the hand-over to the team is faster and
       // keeps several requests in flight, so nothing in this cart is touched.
@@ -1650,8 +1744,11 @@ function statusTicker() {
       // release; a slow site alone proves nothing.
       if (job.state !== 'hunting' || Date.now() - job.swapAt < 20e3 || job.swapFulls < 8) continue;
       job.huntReason = 'lost';
-      log(`⚠️ ${jobName(job)}: seats were taken during the re-hold — hammering to get them back`);
-      tgNotify(`⚠️ <b>${jobName(job)}</b>: someone took the seats during the re-hold.\n🎯 Hammering to get them back...`);
+      // "Full" proves only that the seats are held: by another buyer, or by a booking of
+      // ours whose reply was lost while the site was failing. Either hold ends within 15 min.
+      log(`⚠️ ${jobName(job)}: the re-hold did not get the seats back (the site says full) — hammering to get them back`);
+      tgNotify(`⚠️ <b>${jobName(job)}</b>: the re-hold did not get the seats back — the site says the slot is full.\n` +
+        `Someone else may hold them, or a booking made while the site was failing. Such a hold ends within 15 min.\n🎯 Hammering to get them back...`);
       // Back to a full hunt: take any number of seats again, up to the whole order.
       if (job.state === 'hunting') { job.have = 0; hunt(job); scheduleCatchup(job, job.swapAt); }
       continue;
@@ -1930,6 +2027,12 @@ function startAdmin() {
           id: j.id, date: j.date, time: j.clSlot.time, qty: j.qty, have: j.have, state: j.state, tries: j.attempts,
         })));
       }
+      if (u.pathname === '/site') {
+        return send(200, {
+          state: health.siteState(), last2min: health.summary(2 * 60e3), incidents: health.H.incidents,
+          text: siteStatusText().replace(/<[^>]+>/g, ''),
+        });
+      }
       if (req.method !== 'POST') return send(404, { error: 'not found' });
       if (u.pathname === '/hunt') {
         const date = q('date');
@@ -2114,6 +2217,7 @@ function mainMenuKb() {
   return { inline_keyboard: [
     [{ text: '🎫 New hunt', callback_data: 'cards' }, { text: `🎯 Jobs (${liveJobs().length})`, callback_data: 'jobs' }],
     [{ text: '📊 Consumption', callback_data: 'cons' }, { text: '🔄 Refresh calendar', callback_data: 'ref' }],
+    [{ text: '🌐 Site status', callback_data: 'site' }],
   ] };
 }
 
@@ -2171,6 +2275,58 @@ function consumptionText() {
   t += '\n<i>Rate/runway are the real Evomi balance drop. Per-job split is proportional (approx). Only hunting burns data; held/re-holds are direct (free).</i>';
   return t;
 }
+
+// ── Site status ────────────────────────────────────────
+const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+const fmtSpan = (ms) => {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+  return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+};
+const fmtSec = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1)}s`);
+
+function siteStatusText() {
+  const now = Date.now();
+  const st = health.siteState(now);
+  const badge = {
+    up: '🟢 <b>UP</b> — answering normally',
+    slow: '🟡 <b>SLOW</b> — answering, but slowly or with errors',
+    down: '🔴 <b>DOWN</b> — most requests fail',
+    unknown: '⚪ <b>No data</b> — too little traffic in the last 2 min',
+  }[st];
+  let t = `🌐 <b>Site status</b> · omniavaticanrome.org\n${badge}\n`;
+  t += '<i>Measured from every request the bot itself sends to the site.</i>\n\n';
+  for (const [label, w] of [['Last 2 min', 2 * 60e3], ['Last 15 min', 15 * 60e3], ['Last 60 min', 60 * 60e3]]) {
+    const s = health.summary(w, now);
+    if (!s.site) { t += `<b>${label}</b>: no requests\n`; continue; }
+    t += `<b>${label}</b>: ${s.site.toLocaleString('en')} requests · ${(s.failRate * 100).toFixed(s.failRate && s.failRate < 0.01 ? 1 : 0)}% failed` +
+      ` · median ${fmtSec(s.p50)} · p90 ${fmtSec(s.p90)}\n`;
+  }
+  const h = health.summary(60 * 60e3, now);
+  if (h.failed || h.proxy) {
+    t += `Failures (60 min): server errors ${h.s5xx} · timeouts ${h.timeout} · dropped connections ${h.net}` +
+      `${h.proxy ? ` · proxy refusals ${h.proxy} (not the site)` : ''}\n`;
+  }
+  const last = health.lastAnswerAt();
+  if (last) t += `Last normal answer: ${fmtSpan(now - last)} ago\n`;
+
+  const inc = health.H.incidents;
+  t += `\n<b>Incidents</b> since the bot started (${hhmm(health.H.startedAt)})\n`;
+  if (!inc.length) t += 'None — no slowdowns or outages seen.\n';
+  for (const i of [...inc].reverse().slice(0, 10)) {
+    const icon = i.worst === 'down' ? '🔴' : '🟡';
+    const when = i.end ? `${hhmm(i.start)}–${hhmm(i.end)} · ${fmtSpan(i.end - i.start)}` : `ongoing since ${hhmm(i.start)} · ${fmtSpan(now - i.start)}`;
+    const what = [i.s5xx && `${i.s5xx} server errors`, i.timeout && `${i.timeout} timeouts`, i.net && `${i.net} dropped`].filter(Boolean).join(', ');
+    t += `${icon} ${when} · ${i.worst}${what ? ` (${what})` : ''}\n`;
+  }
+  t += `\n<i>Checked ${hhmm(now)}. Slow = 15%+ failed or median over 5s; down = half or more failed.</i>`;
+  return t;
+}
+
+const siteKb = () => ({ inline_keyboard: [[
+  { text: '🔄 Refresh', callback_data: 'site' }, { text: '🔙 Menu', callback_data: 'menu' },
+]] });
 
 const consumptionKb = () => ({ inline_keyboard: [[
   { text: '🔄 Refresh', callback_data: 'cons' }, { text: '🔙 Menu', callback_data: 'menu' },
@@ -2478,6 +2634,8 @@ async function handleCallback(q) {
   } else if (d === 'cons') {
     await refreshEvomiBalance();
     await tgEdit(chatId, consumptionText(), consumptionKb());
+  } else if (d === 'site') {
+    await tgEdit(chatId, siteStatusText(), siteKb());
   } else if (d === 'ref') {
     await tgEdit(chatId, '⏳ Refreshing...', { inline_keyboard: [] });
     await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
@@ -2570,6 +2728,11 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
   // Restore before the bot listens, so an early tap can't save an empty state.
   await loadState();
   setInterval(statusTicker, 2000);
+  setInterval(() => {
+    const wasOpen = health.H.open;
+    if (health.tick() === 'closed') log(`🌐 Site back to normal after ${fmtSpan(wasOpen.end - wasOpen.start)} (${wasOpen.worst})`);
+    else if (!wasOpen && health.H.open) log(`🌐 Site ${health.H.open.worst === 'down' ? 'DOWN' : 'slow'} — incident started`);
+  }, 5000);
   setInterval(() => maintain().catch((e) => log(`⚠️ Maintenance: ${errText(e)}`)), 60e3);
   // Keep each card's scout session alive and its calendar fresh (opening a session takes
   // ~7s), so the menu never has to do it while the user waits. Runs under CALENDAR_MAX_MS.
