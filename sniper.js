@@ -318,6 +318,7 @@ function saveState() {
       held: j.state === 'held' ? {
         cmSlot: j.cmSlot, codes: j.codes, cookies: j.client.jar, csrf: j.csrf,
         proxyUrl: j.proxyUrl, heldAt: j.heldAt, paying: j.paying, cart: j.cart, have: j.have, batches: j.batches,
+        cartReadAt: j.client.cartReadAt || 0,
       } : null,
     })),
   };
@@ -352,15 +353,24 @@ async function loadState() {
     S.nextId = Math.max(S.nextId, job.id + 1);
     S.jobs.push(job);
     const h = d.held;
-    if (h && Date.now() - h.heldAt < HOLD_TTL_MS) {
+    if (h) {
       const client = makeClient(h.proxyUrl || null, accountBytes);
       client.owner = job.id;
+      client.cartReadAt = h.cartReadAt || 0;
       Object.assign(client.jar, h.cookies);
       // Only an empty cart proves the hold is gone; on errors it is kept and the
-      // regular check decides later.
+      // regular check decides later. The bot's own 15-min count is no proof either:
+      // every cart read restarts the site's timer (measured 2026-10-16: a hold read at
+      // +5 and +10 min ended 15 min after the last read, at +25), so a cart the bot
+      // counts as expired can still be held. On 2026-10-15, 3 such carts were given up.
       let gone = false;
       for (let i = 0; i < 3; i++) {
-        try { gone = cartIsEmpty(await client.http('GET', CHECKOUT_URL)); break; } catch { await sleep(1000); }
+        try {
+          const r = await client.http('GET', CHECKOUT_URL);
+          gone = cartIsEmpty(r);
+          noteCartRead(client, r);
+          break;
+        } catch { await sleep(1000); }
       }
       // A payment finished while the bot was down also empties the cart.
       const paid = gone && h.paying && await paidBySite(client);
@@ -370,7 +380,10 @@ async function loadState() {
         // Unknown for carts saved by an older version: assume several, the cautious case.
         job.batches = h.batches || 2;
         if (paid) { await announcePurchase(job); continue; }
-        log(`  ✅ ${jobName(job)} still held, ${job.have}/${job.qty} (${ttlStr(job)} left)${job.paying ? ' — payment started, re-holding paused' : ''}`);
+        const late = Date.now() - h.heldAt >= HOLD_TTL_MS;
+        log(`  ✅ ${jobName(job)} still held, ${job.have}/${job.qty} ` +
+          `(${late ? 'past the bot\'s own 15 min, but the cart still holds it — re-holding now' : `${ttlStr(job)} left`})` +
+          `${job.paying ? ' — payment started, re-holding paused' : ''}`);
         if (job.paying) watchPayment(job);
         continue;
       }
@@ -572,6 +585,7 @@ async function verifyCart(sess, codes) {
   for (let i = 0; i < 3; i++) {
     let r;
     try { r = await sess.client.http('GET', CHECKOUT_URL); } catch { await sleep(1000); continue; }
+    noteCartRead(sess.client, r);
     if (cartIsEmpty(r)) return { ok: false, why: 'the site gave codes but the cart is empty' };
     // Anything that is not the real checkout page (it carries the pay form) proves nothing.
     if (r.status !== 200 || !r.text.includes('/vouchers/pay')) { await sleep(1000); continue; }
@@ -1000,8 +1014,15 @@ async function setPax(sess, n) {
   if (r.status !== 302) throw new Error(`set_pax answered HTTP ${r.status}`);
 }
 
+// Every read of a real cart page restarts the site's 15-min timer for that cart (measured
+// 2026-10-16), so the time of the last one is kept on the session that holds the cart.
+function noteCartRead(client, r) {
+  if (r.status === 200 && r.text.includes('/vouchers/pay')) client.cartReadAt = Date.now();
+}
+
 async function cartInfo(sess, { timeout } = {}) {
   const r = await sess.client.http('GET', CHECKOUT_URL, { timeout });
+  noteCartRead(sess.client, r);
   if (cartIsEmpty(r)) throw new Error('the cart is empty');
   if (r.status !== 200 || !r.text.includes('/vouchers/pay')) throw new Error(`cart page answered HTTP ${r.status}`);
   const text = stripTags(r.text);
@@ -1572,6 +1593,7 @@ async function checkHeldJobs() {
     const client = job.client;
     let r;
     try { r = await client.http('GET', CHECKOUT_URL); } catch { continue; }
+    noteCartRead(client, r);
     if (!cartIsEmpty(r) || job.state !== 'held' || job.client !== client || job.busy) continue;
     if (job.paying) {
       if (await paidBySite(client)) { await announcePurchase(job); continue; }
@@ -2025,6 +2047,7 @@ function startAdmin() {
       if (u.pathname === '/jobs') {
         return send(200, liveJobs().map((j) => ({
           id: j.id, date: j.date, time: j.clSlot.time, qty: j.qty, have: j.have, state: j.state, tries: j.attempts,
+          heldAt: j.heldAt || null, cartReadAt: j.client?.cartReadAt || null,
         })));
       }
       if (u.pathname === '/site') {
@@ -2034,6 +2057,9 @@ function startAdmin() {
         });
       }
       if (req.method !== 'POST') return send(404, { error: 'not found' });
+      // The admin port listens before the saved jobs are restored: a job started in that
+      // gap would be saved, then restored a second time under the same id.
+      if (!S.restored) return send(503, { error: 'still restoring saved jobs, try again in a few seconds' });
       if (u.pathname === '/hunt') {
         const date = q('date');
         const time = q('time');
@@ -2424,25 +2450,22 @@ function jobsKb(cardKey = DEFAULT_CARD) {
   return { inline_keyboard: rows };
 }
 
-async function tgEdit(chatId, text, kb, tag = '') {
+async function tgEdit(chatId, text, kb) {
   const prev = S.menuMsgs[chatId];
   if (prev) {
     const r = await tgSend('editMessageText', {
       chat_id: chatId, message_id: prev, text, reply_markup: kb, parse_mode: 'HTML',
-    }).catch((e) => ({ ok: false, description: `throw:${errText(e)}` }));
+    }).catch(() => null);
     if (!r || !r.ok) {
       const notModified = r?.description?.includes('not modified');
-      log(`📝 tgEdit[${tag}] edit msg ${prev} NOT ok: ${r?.description || 'null'}${notModified ? ' (kept)' : ' → sending new'}`);
       if (!notModified) {
         const r2 = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' });
         S.menuMsgs[chatId] = r2.result?.message_id;
-        if (!r2.ok) log(`📝 tgEdit[${tag}] resend failed: ${r2.description}`);
       }
     }
   } else {
     const r = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' });
     S.menuMsgs[chatId] = r.result?.message_id;
-    log(`📝 tgEdit[${tag}] no prev → sent msg ${r.result?.message_id} (ok=${r.ok}${r.ok ? '' : ` desc=${r.description}`})`);
   }
 }
 
@@ -2480,15 +2503,12 @@ async function showDates(chatId, page) {
 
 async function showDay(chatId, date) {
   const cardKey = S.pickCard[chatId] || DEFAULT_CARD;
-  log(`🔎 showDay ${date} card=${cardKey} chat=${chatId} — loading`);
-  await tgEdit(chatId, `⏳ Loading ${date}...`, { inline_keyboard: [] }, 'loading');
+  await tgEdit(chatId, `⏳ Loading ${date}...`, { inline_keyboard: [] });
   let day;
   try { day = await withTimeout(fetchSlots(date, true, cardKey), 20000); } catch (e) {
-    log(`🔎 showDay ${date}: fetch FAILED/timeout — ${errText(e)}`);
     await tgEdit(chatId, `⚠️ Could not load ${date}: ${esc(noteError(e))}`, retryKb(`d_${date}`, `dates_${datesPage(date)}`));
     return;
   }
-  log(`🔎 showDay ${date}: fetched ${day.cl.length} slots — rendering`);
   if (!day.cl.length) {
     await tgEdit(chatId, `📅 ${date} — closed, the site has no time slots for it`, backKb(`dates_${datesPage(date)}`, '🔙 Dates'));
     return;
@@ -2496,8 +2516,7 @@ async function showDay(chatId, date) {
   await tgEdit(chatId,
     `📅 <b>${date}</b> · ${CARDS[cardKey].label}${excludedFor(cardKey).has(date) ? ' — sold out or closed on the site' : ''}\n` +
     `All ${day.cl.length} Colosseo times. Tap one to hunt it.\n🟢 has a free seat right now · ⛔ no Carcere time ${CM_GAP_MIN}+ min before · ⌛ passed`,
-    slotsKb(date, day, cardKey), 'slots');
-  log(`🔎 showDay ${date}: rendered OK`);
+    slotsKb(date, day, cardKey));
 }
 
 // Buttons on job messages and in the jobs list.
@@ -2565,7 +2584,6 @@ async function handleCallback(q) {
   const d = q.data || '';
   const chatId = q.message?.chat?.id;
   if (!chatId) return;
-  log(`📲 callback "${d}" from chat ${chatId}`);
   if (!authorized(chatId, q.from?.id)) {
     await tgSend('answerCallbackQuery', { callback_query_id: q.id, text: 'Not authorized' }).catch(() => {});
     return;
@@ -2727,6 +2745,7 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
 
   // Restore before the bot listens, so an early tap can't save an empty state.
   await loadState();
+  S.restored = true;
   setInterval(statusTicker, 2000);
   setInterval(() => {
     const wasOpen = health.H.open;
