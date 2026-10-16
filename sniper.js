@@ -95,6 +95,7 @@ const S = {
   owner: null,
   offset: 0,
   menuMsgs: {},
+  menuSeq: {}, // chatId -> count of menu taps, so late edits can tell the user moved on
   pickCard: {}, // chatId -> card key being set up in the menu
   scouts: {}, // cardKey -> { client, csrf }
   proxyDownUntil: 0,
@@ -457,6 +458,44 @@ async function refreshCalendar(cardKey = DEFAULT_CARD) {
   log(`Calendar [${cardKey}]: ${upcomingDays().filter((d) => excludedFor(cardKey).has(d)).length} of the next ${SCAN_DAYS} days are blocked by the site`);
 }
 
+// The site never says how many seats a slot has, only which slots have at least n free.
+// So the count is found by asking for several n, each answer covering the whole day:
+// first n = MAX_QTY, then together only the n that still tell some slot apart.
+// At most 6 small requests in two rounds, none for a sold-out day. "MAX_QTY or more" is enough, as no
+// cart holds more. The requests wait (3 s at most) while a hand-over re-hold has its
+// seats free, so the menu never competes with it.
+const SEATS_FRESH_MS = 60e3;
+async function seatCounts(c, csrf, card, date, open) {
+  const lo = new Map([...open].map((t) => [t, 1])); // each count is in [lo, hi)
+  const hi = new Map([...open].map((t) => [t, MAX_QTY + 1]));
+  const waitUntil = Date.now() + 3000;
+  const ask = async (n) => {
+    while (Date.now() < waitUntil && S.jobs.some((j) => j.huntReason === 'swap' && rushing(j))) await sleep(100);
+    const has = new Set((await getSlots(c, csrf, card.res, date, n)).map((x) => x.time));
+    for (const t of lo.keys()) {
+      if (has.has(t)) lo.set(t, Math.max(lo.get(t), n)); else hi.set(t, Math.min(hi.get(t), n));
+    }
+  };
+  if (!open.size) return lo;
+  await ask(MAX_QTY);
+  const rest = [];
+  for (let n = 2; n < MAX_QTY; n++) if ([...lo.keys()].some((t) => lo.get(t) < n && n < hi.get(t))) rest.push(n);
+  await Promise.all(rest.map(ask));
+  return lo; // exact below MAX_QTY; MAX_QTY means "MAX_QTY or more"
+}
+
+// The menu shows a day at once with its 🟢 marks, then fills the counts in: the site
+// answers one session's requests one at a time, so counting adds 1.5-4.6 s (measured).
+const seatsFresh = (day) => day.free && Date.now() - day.freeAt < SEATS_FRESH_MS;
+async function refreshSeats(day, date, cardKey) {
+  const card = CARDS[cardKey];
+  await withScout(cardKey, async (c, csrf) => {
+    const open = new Set((await getSlots(c, csrf, card.res, date, 1)).map((x) => x.time));
+    const free = await seatCounts(c, csrf, card, date, open);
+    Object.assign(day, { open, free, freeAt: Date.now() });
+  });
+}
+
 // number_of_pax=0 makes get_availability list every slot, including full ones.
 // With showOpen, one extra request (sent alongside the others, so the menu is no slower)
 // asks which Colosseo times have a free seat right now. That is only for the menu's 🟢
@@ -472,13 +511,22 @@ async function fetchSlots(date, showOpen = false, cardKey = DEFAULT_CARD) {
       getSlots(c, csrf, 'CM', date, 0),
       showOpen ? getSlots(c, csrf, card.res, date, 1).catch(() => null) : null,
     ]);
-    return { cl, cm, at: Date.now(), open: free ? new Set(free.map((x) => x.time)) : cached?.open || null };
+    return {
+      cl, cm, at: Date.now(), open: free ? new Set(free.map((x) => x.time)) : cached?.open || null,
+      // Seat counts survive a slot-list refresh; they carry their own time.
+      free: cached?.free || null, freeAt: cached?.freeAt || 0,
+    };
   });
   S.slots.set(mapKey, data);
   return data;
 }
 
-const openMark = (day, slot) => (day.open?.has(slot.time) ? '🟢 ' : '');
+const seatLabel = (n) => (n >= MAX_QTY ? `${MAX_QTY}+` : `${n}`);
+const openMark = (day, slot) => {
+  const n = seatsFresh(day) ? day.free.get(slot.time) : 0;
+  if (n) return `🟢${seatLabel(n)} `;
+  return day.open?.has(slot.time) ? '🟢 ' : '';
+};
 
 // CM times at least 60 min before the CL time, closest first.
 function cmCandidates(cmSlots, clSlot) {
@@ -2242,8 +2290,7 @@ function mainMenuText() {
 function mainMenuKb() {
   return { inline_keyboard: [
     [{ text: '🎫 New hunt', callback_data: 'cards' }, { text: `🎯 Jobs (${liveJobs().length})`, callback_data: 'jobs' }],
-    [{ text: '📊 Consumption', callback_data: 'cons' }, { text: '🔄 Refresh calendar', callback_data: 'ref' }],
-    [{ text: '🌐 Site status', callback_data: 'site' }],
+    [{ text: '📊 Consumption', callback_data: 'cons' }, { text: '🌐 Site status', callback_data: 'site' }],
   ] };
 }
 
@@ -2513,10 +2560,20 @@ async function showDay(chatId, date) {
     await tgEdit(chatId, `📅 ${date} — closed, the site has no time slots for it`, backKb(`dates_${datesPage(date)}`, '🔙 Dates'));
     return;
   }
-  await tgEdit(chatId,
+  const render = () => tgEdit(chatId,
     `📅 <b>${date}</b> · ${CARDS[cardKey].label}${excludedFor(cardKey).has(date) ? ' — sold out or closed on the site' : ''}\n` +
-    `All ${day.cl.length} Colosseo times. Tap one to hunt it.\n🟢 has a free seat right now · ⛔ no Carcere time ${CM_GAP_MIN}+ min before · ⌛ passed`,
+    `All ${day.cl.length} Colosseo times. Tap one to hunt it.\n` +
+    (seatsFresh(day)
+      ? `🟢3 = 3 seats free right now (${MAX_QTY}+ = ${MAX_QTY} or more), as of ${new Date(day.freeAt).toTimeString().slice(0, 8)}\n`
+      : '🟢 has a free seat right now · counting seats…\n') +
+    `⛔ no Carcere time ${CM_GAP_MIN}+ min before · ⌛ passed`,
     slotsKb(date, day, cardKey));
+  await render();
+  if (seatsFresh(day)) return;
+  // Count the seats, then show them — unless the user has moved on to another screen.
+  const view = S.menuSeq[chatId];
+  try { await withTimeout(refreshSeats(day, date, cardKey), 15000); } catch { return; }
+  if (S.menuSeq[chatId] === view) await render();
 }
 
 // Buttons on job messages and in the jobs list.
@@ -2584,6 +2641,9 @@ async function handleCallback(q) {
   const d = q.data || '';
   const chatId = q.message?.chat?.id;
   if (!chatId) return;
+  // Every tap opens a new screen; work that finishes later (seat counts) checks this
+  // before it edits the menu, so it never paints over the screen the user is on.
+  S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
   if (!authorized(chatId, q.from?.id)) {
     await tgSend('answerCallbackQuery', { callback_query_id: q.id, text: 'Not authorized' }).catch(() => {});
     return;
@@ -2626,7 +2686,11 @@ async function handleCallback(q) {
       : isPast(date, time) ? `${time} has already passed`
         : !cmCandidates(day.cm, slot).length ? `${time} can't be paired: no Carcere time ${CM_GAP_MIN}+ min before it` : '';
     if (no) { await tgEdit(chatId, `⛔ ${no}`, backKb(`d_${date}`)); return; }
-    await tgEdit(chatId, `🎯 <b>${date} · 🏛️ ${time}</b>\nHow many tickets in one cart?`, qtyKb(date, time));
+    const n = seatsFresh(day) ? day.free.get(time) || 0 : null;
+    const seats = n == null ? ''
+      : n ? `🟢 ${seatLabel(n)} seat${n === 1 ? '' : 's'} free right now\n`
+        : '❌ No free seat right now — a hunt hammers until one frees up\n';
+    await tgEdit(chatId, `🎯 <b>${date} · 🏛️ ${time}</b>\n${seats}How many tickets in one cart?`, qtyKb(date, time));
   } else if ((m = d.match(/^q_(\d{4}-\d\d-\d\d)_(\d\d:\d\d)_(\d)$/))) {
     const [, date, time] = m;
     const qty = Number(m[3]);
@@ -2655,8 +2719,8 @@ async function handleCallback(q) {
   } else if (d === 'site') {
     await tgEdit(chatId, siteStatusText(), siteKb());
   } else if (d === 'ref') {
-    await tgEdit(chatId, '⏳ Refreshing...', { inline_keyboard: [] });
-    await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
+    // The Refresh calendar button is gone (the calendar refreshes itself every 20 min);
+    // a tap on an old menu message just shows the menu.
     await tgEdit(chatId, mainMenuText(), mainMenuKb());
   }
 }
@@ -2664,6 +2728,7 @@ async function handleCallback(q) {
 async function handleCommand(msg) {
   const chatId = msg.chat?.id;
   if (!chatId || !authorized(chatId, msg.from?.id)) return;
+  S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
   const cmd = (msg.text || '').split('@')[0].split(' ')[0].toLowerCase();
   if (cmd === '/start' || cmd === '/menu') {
     S.menuMsgs[chatId] = null;
