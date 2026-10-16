@@ -1610,7 +1610,7 @@ const stopKb = (job) => ({ inline_keyboard: [[{ text: '⏹ Stop hunting', callba
 const heldKb = (job) => ({ inline_keyboard: [
   [{ text: job.have < job.qty ? `🛒 Checkout (${job.have} now)` : '🛒 Checkout', callback_data: `co_${job.id}` }, { text: '❌ Release', callback_data: `rel_${job.id}` }],
   [{ text: '💳 I paid — stop re-holding', callback_data: `paid_${job.id}` }],
-  ...(job.have < job.qty ? [[{ text: `🏁 Stop at ${job.have} and check out`, callback_data: `fin_${job.id}` }]] : []),
+  ...(job.have < job.qty ? [[{ text: `🏁 Keep ${job.have}, stop hunting & check out`, callback_data: `fin_${job.id}` }]] : []),
 ] });
 
 // Edits the job's messages in place; without kb the buttons are removed.
@@ -2232,7 +2232,7 @@ function qtyKb(date, time) {
 }
 
 const jobsOf = (cardKey) => liveJobs().filter((j) => (j.card || DEFAULT_CARD) === cardKey);
-const jobsText = (cardKey = DEFAULT_CARD) => `🎯 <b>Jobs · ${CARDS[cardKey].label}</b>\n🎯 hunting · ✅ held`;
+const jobsText = (cardKey = DEFAULT_CARD) => `🎯 <b>Jobs · ${CARDS[cardKey].label}</b>\n🎯 hunting · 🟡 stacking · ✅ held\n🏁 N = keep the N caught, stop hunting the rest`;
 
 // The jobs menu asks which card first, then lists only that card's jobs.
 function jobsCardsText() {
@@ -2253,6 +2253,8 @@ function jobsKb(cardKey = DEFAULT_CARD) {
   const rows = jobsOf(cardKey).map((j) => (j.state === 'held'
     ? [
       { text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} ${j.have}/${j.qty} · ${ttlStr(j)}`, callback_data: 'noop' },
+      // Settle for what is caught: stop stacking, keep holding, the row turns green.
+      ...(j.have < j.qty ? [{ text: `🏁 ${j.have}`, callback_data: `fin_${j.id}` }] : []),
       { text: '🛒', callback_data: `co_${j.id}` },
       { text: '❌', callback_data: `rel_${j.id}` },
     ]
@@ -2375,6 +2377,8 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
     saveState();
     log(`🏁 ${jobName(job)}: stacking stopped by the user at ${tickets(job.have)}`);
     editJobMsgs(job, heldText(job), heldKb(job));
+    // From the jobs list just show the row turned green; the job message also hands over the link.
+    if (fromMenu) return tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
     return jobAction('co', job, chatId, msgId, fromMenu);
   }
   if (act === 'keep') {
