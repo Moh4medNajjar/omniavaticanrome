@@ -2655,9 +2655,10 @@ function jobsCardsKb() {
 }
 
 // Telegram gives every button in a row the same width, so each job gets a full-width
-// row for its details and a second row for its buttons.
+// row for its details and a second row for its buttons. Soonest slot first.
 function jobsKb(cardKey = DEFAULT_CARD) {
-  const rows = jobsOf(cardKey).flatMap((j) => (j.state === 'held'
+  const when = (j) => `${j.date} ${j.clSlot.time}`;
+  const rows = [...jobsOf(cardKey)].sort((a, b) => when(a).localeCompare(when(b))).flatMap((j) => (j.state === 'held'
     ? [
       [{ text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} · 🎟 ${j.have < j.qty ? `${j.have}/${j.qty}` : j.have} tickets`, callback_data: 'noop' }],
       [
