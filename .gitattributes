@@ -1,0 +1,2 @@
+# Shell scripts run on the Linux VPS: a CRLF checkout (core.autocrlf on Windows) would break them.
+*.sh text eol=lf

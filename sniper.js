@@ -229,33 +229,149 @@ function upcomingDays(n = SCAN_DAYS) {
 // the bot never bursts past Telegram's limits, and globally paused on a 429 flood-wait so
 // repeated sends can never re-escalate a ban (what earlier earned a multi-hour FLOOD_WAIT).
 // getUpdates (the read poll) bypasses the queue — it is not a send and not rate-limited.
-let tgChain = Promise.resolve();
-let tgNextAt = 0;
-const TG_MIN_GAP_MS = 1300;
+// ── Telegram send queue ────────────────────────────────
+// Telegram's limits: about 1 message per second in a chat, 20 per minute in a group,
+// 30 per second overall. A single line of sends 1.3 s apart (2026-10-15, after a flood
+// ban) kept us far under them, but made every menu tap wait behind job-message updates.
+// Now menu sends (`ui`) go first, each chat keeps its own pace, background updates may
+// use only part of a group's minute (so the menu always has room), and a queued edit of
+// a message is replaced by a newer one instead of both being sent.
+const TG_GAP_MS = 60; // between any two sends: under 17/s
+const TG_PRIVATE_GAP_MS = 1050;
+const TG_GROUP_GAP_MS = 1500;
+const TG_GROUP_PER_MIN = 18;
+const TG_GROUP_BG_PER_MIN = 12;
+const tgq = { items: [], pumping: false, nextAt: 0, chats: new Map() };
+const tgStats = { ui: 0, bg: 0, merged: 0, failed: 0, waitMax: 0, waits: [], since: Date.now() };
 
-function tgSend(method, body) {
+// Messages in a chat count towards its limits; button answers and setup calls do not.
+const chatOf = (method, body) => (method === 'answerCallbackQuery' || body?.chat_id == null ? null : body.chat_id);
+
+function chatPace(chat) {
+  let p = tgq.chats.get(chat);
+  if (!p) { p = { nextAt: 0, sent: [] }; tgq.chats.set(chat, p); }
+  const cut = Date.now() - 60e3;
+  while (p.sent.length && p.sent[0] < cut) p.sent.shift();
+  return p;
+}
+
+// When this item may go: now, or the moment its chat allows it.
+function readyAt(it) {
+  if (it.chat == null) return 0;
+  const p = chatPace(it.chat);
+  let at = p.nextAt;
+  if (it.chat < 0) { // groups have negative ids
+    const cap = it.ui ? TG_GROUP_PER_MIN : TG_GROUP_BG_PER_MIN;
+    if (p.sent.length >= cap) at = Math.max(at, p.sent[p.sent.length - cap] + 60e3);
+  }
+  return at;
+}
+
+function tgSend(method, body, { ui = false } = {}) {
   if (!TOKEN) return Promise.resolve({ ok: true });
   if (method === 'getUpdates') return tg(TOKEN, method, body).catch(() => ({ ok: false }));
-  const run = async () => {
-    if (Date.now() < S.tgFloodUntil) {
-      return { ok: false, error_code: 429, parameters: { retry_after: Math.ceil((S.tgFloodUntil - Date.now()) / 1000) }, skipped: true };
-    }
-    const wait = tgNextAt - Date.now();
-    if (wait > 0) await sleep(wait);
-    tgNextAt = Date.now() + TG_MIN_GAP_MS;
-    const r = await tg(TOKEN, method, body).catch((e) => ({ ok: false, error_code: 0, description: errText(e) }));
-    if (r && r.error_code === 429) {
-      const ra = r.parameters?.retry_after || 5;
-      const until = Date.now() + (ra + 1) * 1000;
-      if (until > S.tgFloodUntil) {
-        S.tgFloodUntil = until;
-        log(`⛔ Telegram flood-wait ${ra}s — pausing ALL sends until ${new Date(until).toLocaleTimeString()}`);
+  return new Promise((resolve) => {
+    const chat = chatOf(method, body);
+    // A newer edit of a message that is still waiting replaces the waiting one.
+    if (method === 'editMessageText' && chat != null) {
+      const old = tgq.items.find((x) => x.method === method && x.chat === chat && x.body.message_id === body.message_id);
+      if (old) {
+        old.done({ ok: true, merged: true });
+        old.body = body; old.done = resolve; old.ui = old.ui || ui;
+        tgStats.merged++;
+        return;
       }
     }
-    return r;
-  };
-  tgChain = tgChain.then(run, run);
-  return tgChain;
+    tgq.items.push({ method, body, chat, ui, done: resolve, queuedAt: Date.now() });
+    tgPump();
+  });
+}
+
+async function tgPump() {
+  if (tgq.pumping) return;
+  tgq.pumping = true;
+  try {
+    while (tgq.items.length) {
+      if (Date.now() < S.tgFloodUntil) {
+        // Flood-wait: everything waiting fails at once, as before.
+        const retryAfter = Math.ceil((S.tgFloodUntil - Date.now()) / 1000);
+        for (const it of tgq.items.splice(0)) it.done({ ok: false, error_code: 429, parameters: { retry_after: retryAfter }, skipped: true });
+        break;
+      }
+      // Menu sends first, oldest first; anything whose chat must still wait is skipped over.
+      const now = Date.now();
+      let pick = -1;
+      let soonest = Infinity;
+      for (const ui of [true, false]) {
+        for (let i = 0; i < tgq.items.length && pick < 0; i++) {
+          if (tgq.items[i].ui !== ui) continue;
+          const at = readyAt(tgq.items[i]);
+          if (at <= now) pick = i; else soonest = Math.min(soonest, at);
+        }
+        if (pick >= 0) break;
+      }
+      if (pick < 0) { await sleep(Math.max(20, Math.min(soonest - now, 200))); continue; }
+      const it = tgq.items.splice(pick, 1)[0];
+      const gap = tgq.nextAt - Date.now();
+      if (gap > 0) await sleep(gap);
+      tgq.nextAt = Date.now() + TG_GAP_MS;
+      if (it.chat != null) {
+        const p = chatPace(it.chat);
+        p.nextAt = Date.now() + (it.chat < 0 ? TG_GROUP_GAP_MS : TG_PRIVATE_GAP_MS);
+        p.sent.push(Date.now());
+      }
+      const waited = Date.now() - it.queuedAt;
+      tgStats[it.ui ? 'ui' : 'bg']++;
+      tgStats.waitMax = Math.max(tgStats.waitMax, waited);
+      if (tgStats.waits.length < 2000) tgStats.waits.push(waited);
+      // Whatever goes wrong with one send, the queue keeps going for the others.
+      let r;
+      try {
+        r = await tg(TOKEN, it.method, it.body).catch((e) => ({ ok: false, error_code: 0, description: errText(e) }));
+        if (r && !r.ok) tgStats.failed++;
+        if (r && r.error_code === 429) {
+          const ra = r.parameters?.retry_after || 5;
+          const until = Date.now() + (ra + 1) * 1000;
+          if (until > S.tgFloodUntil) {
+            S.tgFloodUntil = until;
+            log(`⛔ Telegram flood-wait ${ra}s — pausing ALL sends until ${new Date(until).toLocaleTimeString()}`);
+          }
+        }
+        if (r && it.chat != null && isDeadChat(r)) dropChat(it.chat, r.description);
+      } catch (e) {
+        r = { ok: false, error_code: 0, description: errText(e) };
+      }
+      it.done(r);
+    }
+  } finally {
+    tgq.pumping = false;
+  }
+}
+
+// Telegram says the chat is gone for good (deleted group, bot removed or blocked).
+const isDeadChat = (r) => (r.error_code === 400 && /chat not found/i.test(r.description || ''))
+  || (r.error_code === 403 && /kicked|not a member|blocked by the user|deactivated/i.test(r.description || ''));
+function dropChat(chat, why) {
+  if (!S.chats.has(chat)) return;
+  S.chats.delete(chat);
+  for (const j of S.jobs) j.msgs = (j.msgs || []).filter((m) => m.chatId !== chat);
+  // Whatever else was waiting for that chat would fail the same way.
+  for (const it of tgq.items.filter((x) => x.chat === chat)) it.done({ ok: false, error_code: 400, description: why });
+  tgq.items = tgq.items.filter((x) => x.chat !== chat);
+  log(`📪 Telegram chat ${chat} dropped: ${why}`);
+  saveState();
+}
+
+// One line every 15 min: how much went out and how long it waited.
+function tgReport() {
+  const w = [...tgStats.waits].sort((a, b) => a - b);
+  const p = (q) => (w.length ? `${(w[Math.min(w.length - 1, Math.floor(q * w.length))] / 1000).toFixed(1)}s` : '—');
+  const mins = Math.max(1, (Date.now() - tgStats.since) / 60e3);
+  if (tgStats.ui + tgStats.bg) {
+    log(`📨 Telegram, last ${Math.round(mins)} min: ${tgStats.ui} menu + ${tgStats.bg} background sends (${((tgStats.ui + tgStats.bg) / mins).toFixed(1)}/min), ` +
+      `${tgStats.merged} merged, ${tgStats.failed} failed · queue wait median ${p(0.5)}, p90 ${p(0.9)}, max ${(tgStats.waitMax / 1000).toFixed(1)}s`);
+  }
+  Object.assign(tgStats, { ui: 0, bg: 0, merged: 0, failed: 0, waitMax: 0, waits: [], since: Date.now() });
 }
 
 // For messages that must arrive: retries network failures. On a short rate-limit it waits
@@ -2502,16 +2618,16 @@ async function tgEdit(chatId, text, kb) {
   if (prev) {
     const r = await tgSend('editMessageText', {
       chat_id: chatId, message_id: prev, text, reply_markup: kb, parse_mode: 'HTML',
-    }).catch(() => null);
+    }, { ui: true }).catch(() => null);
     if (!r || !r.ok) {
       const notModified = r?.description?.includes('not modified');
       if (!notModified) {
-        const r2 = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' });
+        const r2 = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' }, { ui: true });
         S.menuMsgs[chatId] = r2.result?.message_id;
       }
     }
   } else {
-    const r = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' });
+    const r = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' }, { ui: true });
     S.menuMsgs[chatId] = r.result?.message_id;
   }
 }
@@ -2581,17 +2697,17 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
   const ownMsg = job.msgs.some((x) => x.chatId === chatId && x.msgId === msgId);
   const dropButtons = () => {
     if (fromMenu || ownMsg) return;
-    tgSend('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+    tgSend('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }, { ui: true }).catch(() => {});
   };
   if (act === 'co') {
     const text = job.state !== 'held' ? '♻️ The bot is re-catching these tickets right now. Try again in a few seconds.'
       : proxyHost.startsWith('localhost') ? '⏳ The checkout link is not ready yet. Try again in a few seconds.'
         : `🛒 <b>Checkout</b>\n📅 ${job.date} | ${job.clSlot.time} · ${tickets(job.have)}${job.have < job.qty ? ` of ${job.qty} so far` : ''}\n${checkoutTiming(job)}\n\n👉 <a href="${checkoutLink(job)}">Open Cart</a>`;
     // No preview: Telegram would fetch the private cart link to build one.
-    await tgSend('sendMessage', { chat_id: chatId, parse_mode: 'HTML', text, link_preview_options: { is_disabled: true } });
+    await tgSend('sendMessage', { chat_id: chatId, parse_mode: 'HTML', text, link_preview_options: { is_disabled: true } }, { ui: true });
     return;
   }
-  const setButtons = (kb) => tgSend('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: kb }).catch(() => {});
+  const setButtons = (kb) => tgSend('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: kb }, { ui: true }).catch(() => {});
   if ((act === 'rel' || act === 'paid') && job.state === 'held') {
     // One stray tap must not cost a caught cart, so both of these ask first.
     const yes = act === 'rel'
@@ -2627,7 +2743,7 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
     if (job.state === 'held' && job.paying) {
       resumeReholds(job);
       log(`▶️ Re-holding resumed for ${jobName(job)}`);
-      tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: `▶️ Re-holding resumed — ${jobName(job)}` }).catch(() => {});
+      tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: `▶️ Re-holding resumed — ${jobName(job)}` }, { ui: true }).catch(() => {});
     } else {
       dropButtons();
     }
@@ -2645,10 +2761,10 @@ async function handleCallback(q) {
   // before it edits the menu, so it never paints over the screen the user is on.
   S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
   if (!authorized(chatId, q.from?.id)) {
-    await tgSend('answerCallbackQuery', { callback_query_id: q.id, text: 'Not authorized' }).catch(() => {});
+    await tgSend('answerCallbackQuery', { callback_query_id: q.id, text: 'Not authorized' }, { ui: true }).catch(() => {});
     return;
   }
-  await tgSend('answerCallbackQuery', { callback_query_id: q.id }).catch(() => {});
+  await tgSend('answerCallbackQuery', { callback_query_id: q.id }, { ui: true }).catch(() => {});
   const msgId = q.message.message_id;
   const fromMenu = msgId === S.menuMsgs[chatId];
 
@@ -2657,7 +2773,7 @@ async function handleCallback(q) {
     const job = S.jobs.find((j) => j.id === Number(jb[2]) && j.state !== 'done');
     if (job) return jobAction(jb[1], job, chatId, msgId, fromMenu);
     if (fromMenu) return tgEdit(chatId, jobsCardsText(), jobsCardsKb());
-    await tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: '⚪ This job is no longer active.' }).catch(() => {});
+    await tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: '⚪ This job is no longer active.' }, { ui: true }).catch(() => {});
     return;
   }
 
@@ -2812,6 +2928,7 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
   await loadState();
   S.restored = true;
   setInterval(statusTicker, 2000);
+  setInterval(tgReport, 15 * 60e3);
   setInterval(() => {
     const wasOpen = health.H.open;
     if (health.tick() === 'closed') log(`🌐 Site back to normal after ${fmtSpan(wasOpen.end - wasOpen.start)} (${wasOpen.worst})`);
