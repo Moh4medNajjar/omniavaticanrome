@@ -2654,18 +2654,22 @@ function jobsCardsKb() {
   ] };
 }
 
+// Telegram gives every button in a row the same width, so each job gets a full-width
+// row for its details and a second row for its buttons.
 function jobsKb(cardKey = DEFAULT_CARD) {
-  const rows = jobsOf(cardKey).map((j) => (j.state === 'held'
+  const rows = jobsOf(cardKey).flatMap((j) => (j.state === 'held'
     ? [
-      { text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} ${j.have}/${j.qty} · ${ttlStr(j)}`, callback_data: 'noop' },
-      // Settle for what is caught: stop stacking, keep holding, the row turns green.
-      ...(j.have < j.qty ? [{ text: `🏁 ${j.have}`, callback_data: `fin_${j.id}` }] : []),
-      { text: '🛒', callback_data: `co_${j.id}` },
-      { text: '❌', callback_data: `rel_${j.id}` },
+      [{ text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} · 🎟 ${j.have < j.qty ? `${j.have}/${j.qty}` : j.have} tickets`, callback_data: 'noop' }],
+      [
+        // Settle for what is caught: stop stacking, keep holding, the row turns green.
+        ...(j.have < j.qty ? [{ text: `🏁 Keep ${j.have}`, callback_data: `fin_${j.id}` }] : []),
+        { text: '🛒 Checkout', callback_data: `co_${j.id}` },
+        { text: '❌ Release', callback_data: `rel_${j.id}` },
+      ],
     ]
     : [
-      { text: `🎯 ${j.date.slice(5)} ${j.clSlot.time} ×${j.qty} · ${j.attempts.toLocaleString('en')} tries`, callback_data: 'noop' },
-      { text: '⏹', callback_data: `stop_${j.id}` },
+      [{ text: `🎯 ${j.date.slice(5)} ${j.clSlot.time} · ×${j.qty} · ${j.attempts.toLocaleString('en')} tries`, callback_data: 'noop' }],
+      [{ text: '⏹ Stop', callback_data: `stop_${j.id}` }],
     ]));
   if (!rows.length) rows.push([{ text: 'No jobs for this card', callback_data: 'noop' }]);
   rows.push([{ text: '🔄 Refresh', callback_data: `jobsk_${cardKey}` }, { text: '🔙 Cards', callback_data: 'jobs' }]);
