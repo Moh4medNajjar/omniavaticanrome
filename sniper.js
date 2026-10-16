@@ -4,7 +4,7 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
-const { makeClient, sleep, dmy, mins, stamp, BASE, LOC, AREAS, UA, CARD_ID } = require('./lib/client');
+const { makeClient, sleep, dmy, mins, stamp, BASE, LOC, AREAS, UA, CARD_ID, CARDS, DEFAULT_CARD } = require('./lib/client');
 const { openSession, getExcludedDays, getSlots, xhrHeaders, reservationCodes } = require('./lib/site');
 const { tg, resolveChat, drainUpdates } = require('./lib/telegram');
 const { withStickySession } = require('./lib/proxy');
@@ -52,31 +52,130 @@ const MAX_QUICK_RENEWALS = 5;
 const MAX_REHOLDS = 2;
 const REHOLD_SPACING_MS = 25e3;
 const QUICK_RETRIES = 2;
-const CARD_CODE = '40.04.23';
+
+// The card a job targets, resolved to its config. Anything without a card (old saved jobs,
+// ad-hoc sessions) falls back to the default card, so existing holds behave unchanged.
+const cardOf = (x) => CARDS[(x && x.card) || DEFAULT_CARD];
 
 // ── State ──────────────────────────────────────────────
 // A job is one target (date + Colosseo time + ticket count). It hammers the slot until it
 // catches the tickets, keeps them, and goes back to hammering if they are ever lost.
 // It ends only when someone stops it, marks it paid, or the slot time passes.
 const S = {
-  excluded: new Set(),
-  calendarAt: 0,
-  slots: new Map(),
+  // Calendar and slot state are per card (a date sold out on one card can be open on the other).
+  excludedByCard: {},
+  calendarAtByCard: {},
+  slots: new Map(), // key `${cardKey}:${date}`
   jobs: [],
   nextId: 1,
   chats: new Set(),
   owner: null,
   offset: 0,
   menuMsgs: {},
-  scoutClient: null,
-  scoutCsrf: null,
+  pickCard: {}, // chatId -> card key being set up in the menu
+  scouts: {}, // cardKey -> { client, csrf }
   proxyDownUntil: 0,
   proxyFails: 0,
   proxyWarned: false,
   workers: new Set(),
   stopping: false,
   lastStart: null,
+  tgFloodUntil: 0, // while in the future, all Telegram sends are paused (flood-wait)
+  // Proxy bandwidth meter. total/byOwner are cumulative app-layer bytes since start;
+  // window holds [t, n, owner] for the last 10 min so we can show a live MB/hr rate.
+  proxyBytes: { total: 0, byOwner: {}, window: [], startedAt: Date.now() },
+  // Real Evomi balance (Core Residential), fetched from their public API and cached.
+  // history holds {t, mb} samples so the real burn rate = how fast the balance actually
+  // drops (the ground truth Evomi bills), not our app-layer byte estimate. startMb is the
+  // balance when this run began, for "used this session".
+  evomi: { mb: null, name: '', at: 0, err: null, startMb: null, history: [] },
 };
+
+const EVOMI_API_KEY = process.env.EVOMI_API_KEY || '';
+// The host in PROXY picks which Evomi product's balance to read (core-residential → rpc).
+const EVOMI_HOST = (process.env.PROXY || '').match(/@([^:/]+)/)?.[1] || '';
+
+async function refreshEvomiBalance(force = false) {
+  if (!EVOMI_API_KEY) return;
+  if (!force && Date.now() - S.evomi.at < 60e3) return;
+  try {
+    const r = await fetch('https://api.evomi.com/public', {
+      headers: { 'x-apikey': EVOMI_API_KEY }, signal: AbortSignal.timeout(10000),
+    });
+    const d = await r.json();
+    if (!d || d.success !== true) throw new Error(`HTTP ${r.status}`);
+    const prods = d.products || {};
+    let mb = null; let name = '';
+    for (const [k, v] of Object.entries(prods)) {
+      if (v && v.endpoint && EVOMI_HOST && v.endpoint === EVOMI_HOST && typeof v.balance_mb === 'number') { mb = v.balance_mb; name = k; break; }
+    }
+    if (mb == null && typeof prods.rpc?.balance_mb === 'number') { mb = prods.rpc.balance_mb; name = 'rpc'; }
+    const now = Date.now();
+    const prev = S.evomi;
+    const history = prev.history || [];
+    if (mb != null) {
+      history.push([now, mb]);
+      const cut = now - 3 * 3600e3; // keep 3 h of samples
+      while (history.length > 2 && history[0][0] < cut) history.shift();
+    }
+    S.evomi = {
+      mb, name, at: now, err: mb == null ? 'product not found' : null,
+      startMb: prev.startMb == null && mb != null ? mb : prev.startMb,
+      history,
+    };
+  } catch (e) {
+    S.evomi = { ...S.evomi, at: Date.now(), err: errText(e) };
+  }
+}
+
+// Real burn rate (MB/hr) from the Evomi balance drop over the sampled window. Uses the
+// oldest sample at least MIN_SPAN old so the figure is stable; returns null until enough
+// history exists. A balance that went up (top-up) in the window yields 0, not a negative.
+function evomiRateMBh() {
+  const h = S.evomi.history || [];
+  if (h.length < 2) return null;
+  const now = Date.now();
+  const MIN_SPAN = 6 * 60e3;
+  let old = h[0];
+  for (const s of h) { if (now - s[0] >= MIN_SPAN) old = s; else break; }
+  const spanMs = now - old[0];
+  if (spanMs < MIN_SPAN) return null;
+  const drop = old[1] - S.evomi.mb;
+  return Math.max(0, drop) / (spanMs / 3.6e6);
+}
+
+// Evomi (like most residential proxies) bills on-wire bytes, which include TLS/framing we
+// can't see at the app layer, so the raw estimate runs low. This scales it closer to real.
+const PROXY_OVERHEAD = 1.3;
+const RATE_WINDOW_MS = 10 * 60e3;
+
+function accountBytes(n, proxied, owner) {
+  if (!proxied || !n) return;
+  const b = S.proxyBytes;
+  b.total += n;
+  const key = owner == null ? 'scout/other' : owner;
+  b.byOwner[key] = (b.byOwner[key] || 0) + n;
+  const now = Date.now();
+  b.window.push([now, n, key]);
+  const cut = now - RATE_WINDOW_MS;
+  while (b.window.length && b.window[0][0] < cut) b.window.shift();
+}
+
+// MB/hr over the rolling window, optionally for one owner. Uses the real window span so a
+// freshly started bot doesn't report a misleadingly low rate.
+function proxyRateMBh(owner) {
+  const b = S.proxyBytes;
+  if (!b.window.length) return 0;
+  const spanMs = Math.max(30e3, Date.now() - b.window[0][0]);
+  let sum = 0;
+  for (const [, n, key] of b.window) if (owner === undefined || key === owner) sum += n;
+  return (sum * PROXY_OVERHEAD) / 1e6 / (spanMs / 3.6e6);
+}
+
+const mb = (bytes) => (bytes * PROXY_OVERHEAD) / 1e6;
+
+const calAt = (cardKey = DEFAULT_CARD) => S.calendarAtByCard[cardKey] || 0;
+const excludedFor = (cardKey = DEFAULT_CARD) => S.excludedByCard[cardKey] || new Set();
 
 const log = (m) => console.log(`${stamp()} ${m}`);
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -102,17 +201,50 @@ function upcomingDays(n = SCAN_DAYS) {
 }
 
 // ── Telegram basics ────────────────────────────────────
-const tgSend = (method, body) => (TOKEN ? tg(TOKEN, method, body) : Promise.resolve({ ok: true }));
+// All Telegram API calls funnel through here. They are serialized with a minimum gap so
+// the bot never bursts past Telegram's limits, and globally paused on a 429 flood-wait so
+// repeated sends can never re-escalate a ban (what earlier earned a multi-hour FLOOD_WAIT).
+// getUpdates (the read poll) bypasses the queue — it is not a send and not rate-limited.
+let tgChain = Promise.resolve();
+let tgNextAt = 0;
+const TG_MIN_GAP_MS = 1300;
 
-// For messages that must arrive: retries network failures and waits out Telegram's rate limit.
+function tgSend(method, body) {
+  if (!TOKEN) return Promise.resolve({ ok: true });
+  if (method === 'getUpdates') return tg(TOKEN, method, body).catch(() => ({ ok: false }));
+  const run = async () => {
+    if (Date.now() < S.tgFloodUntil) {
+      return { ok: false, error_code: 429, parameters: { retry_after: Math.ceil((S.tgFloodUntil - Date.now()) / 1000) }, skipped: true };
+    }
+    const wait = tgNextAt - Date.now();
+    if (wait > 0) await sleep(wait);
+    tgNextAt = Date.now() + TG_MIN_GAP_MS;
+    const r = await tg(TOKEN, method, body).catch((e) => ({ ok: false, error_code: 0, description: errText(e) }));
+    if (r && r.error_code === 429) {
+      const ra = r.parameters?.retry_after || 5;
+      const until = Date.now() + (ra + 1) * 1000;
+      if (until > S.tgFloodUntil) {
+        S.tgFloodUntil = until;
+        log(`⛔ Telegram flood-wait ${ra}s — pausing ALL sends until ${new Date(until).toLocaleTimeString()}`);
+      }
+    }
+    return r;
+  };
+  tgChain = tgChain.then(run, run);
+  return tgChain;
+}
+
+// For messages that must arrive: retries network failures. On a short rate-limit it waits
+// it out; on a long flood-wait it gives up rather than sitting for minutes/hours.
 async function tgSure(method, body) {
-  let r = null;
-  for (let i = 0; i < 4; i++) {
-    r = await tgSend(method, body).catch(() => null);
+  for (let i = 0; i < 3; i++) {
+    const r = await tgSend(method, body).catch(() => null);
     if (r && r.error_code !== 429) return r;
-    await sleep(((r?.parameters?.retry_after || 2) + 1) * 1000);
+    const ra = r?.parameters?.retry_after || 2;
+    if (ra > 120) return r;
+    await sleep((ra + 1) * 1000);
   }
-  return r;
+  return null;
 }
 
 function tgNotify(text, kb) {
@@ -158,7 +290,7 @@ function saveState() {
     nextId: S.nextId,
     chats: [...S.chats],
     jobs: S.jobs.filter((j) => j.state !== 'done').map((j) => ({
-      id: j.id, token: j.token, date: j.date, clSlot: j.clSlot, cmSlots: j.cmSlots, qty: j.qty,
+      id: j.id, token: j.token, date: j.date, clSlot: j.clSlot, cmSlots: j.cmSlots, qty: j.qty, card: j.card,
       startedAt: j.startedAt, attempts: j.attempts, msgs: j.msgs,
       held: j.state === 'held' ? {
         cmSlot: j.cmSlot, codes: j.codes, cookies: j.client.jar, csrf: j.csrf,
@@ -198,7 +330,8 @@ async function loadState() {
     S.jobs.push(job);
     const h = d.held;
     if (h && Date.now() - h.heldAt < HOLD_TTL_MS) {
-      const client = makeClient(h.proxyUrl || null);
+      const client = makeClient(h.proxyUrl || null, accountBytes);
+      client.owner = job.id;
       Object.assign(client.jar, h.cookies);
       // Only an empty cart proves the hold is gone; on errors it is kept and the
       // regular check decides later.
@@ -235,68 +368,77 @@ async function loadState() {
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 const ask = (q) => new Promise((r) => rl.question(q, r));
 
-// ── Scout session (shared, read-only) ──────────────────
-async function ensureScout() {
-  if (S.scoutClient) return;
-  const client = makeClient(nextProxy());
+// ── Scout session (one per card, shared, read-only) ────
+async function ensureScout(cardKey = DEFAULT_CARD) {
+  if (S.scouts[cardKey]) return;
+  // The scout only reads the calendar and slot lists, so it runs direct from the server IP
+  // (like re-holds): faster than the proxy and immune to proxy outages — which otherwise
+  // leave the menu stuck on "Loading…". Its light, well-spaced traffic won't get the IP
+  // blocked the way high-volume hunting would.
+  const client = makeClient(null, accountBytes);
+  client.owner = `scout:${cardKey}`;
   try {
-    const { csrf } = await openSession(client, { adults: 1 });
-    S.scoutClient = client;
-    S.scoutCsrf = csrf;
+    const { csrf } = await openSession(client, { adults: 1, card: CARDS[cardKey] });
+    S.scouts[cardKey] = { client, csrf };
   } catch (e) {
     client.close();
     throw e;
   }
 }
 
-async function resetScout() {
-  if (S.scoutClient) S.scoutClient.close();
-  S.scoutClient = null;
-  await ensureScout();
+async function resetScout(cardKey = DEFAULT_CARD) {
+  if (S.scouts[cardKey]) S.scouts[cardKey].client.close();
+  delete S.scouts[cardKey];
+  await ensureScout(cardKey);
 }
 
-async function withScout(fn) {
+async function withScout(cardKey, fn) {
   try {
-    await ensureScout();
-    return await fn(S.scoutClient, S.scoutCsrf);
+    await ensureScout(cardKey);
+    const s = S.scouts[cardKey];
+    return await fn(s.client, s.csrf);
   } catch (e) {
     noteError(e);
-    await resetScout();
-    return fn(S.scoutClient, S.scoutCsrf);
+    await resetScout(cardKey);
+    const s = S.scouts[cardKey];
+    return fn(s.client, s.csrf);
   }
 }
 
 // ── Calendar & slots ───────────────────────────────────
 // Every day is listed; the site's blocked days (sold out or closed) are only marked.
-async function refreshCalendar() {
-  log('Fetching calendar...');
-  const [exCM, exCL] = await withScout(async (c, csrf) => {
-    const a = await getExcludedDays(c, csrf, 'CM');
+async function refreshCalendar(cardKey = DEFAULT_CARD) {
+  const card = CARDS[cardKey];
+  log(`Fetching calendar [${cardKey}]...`);
+  const [exCM, exRes] = await withScout(cardKey, async (c, csrf) => {
+    const a = await getExcludedDays(c, csrf, 'CM', card);
     await sleep(200);
-    return [a, await getExcludedDays(c, csrf, 'CL')];
+    return [a, await getExcludedDays(c, csrf, card.res, card)];
   });
-  S.excluded = new Set([...exCM, ...exCL]);
-  S.calendarAt = Date.now();
-  S.slots.clear();
-  log(`Calendar: ${upcomingDays().filter((d) => S.excluded.has(d)).length} of the next ${SCAN_DAYS} days are blocked by the site`);
+  S.excludedByCard[cardKey] = new Set([...exCM, ...exRes]);
+  S.calendarAtByCard[cardKey] = Date.now();
+  for (const k of [...S.slots.keys()]) if (k.startsWith(`${cardKey}:`)) S.slots.delete(k);
+  log(`Calendar [${cardKey}]: ${upcomingDays().filter((d) => excludedFor(cardKey).has(d)).length} of the next ${SCAN_DAYS} days are blocked by the site`);
 }
 
 // number_of_pax=0 makes get_availability list every slot, including full ones.
 // With showOpen, one extra request (sent alongside the others, so the menu is no slower)
 // asks which Colosseo times have a free seat right now. That is only for the menu's 🟢
 // marks: it is read once when a day is opened and never checked again by a hunt.
-async function fetchSlots(date, showOpen = false) {
-  const cached = S.slots.get(date);
+async function fetchSlots(date, showOpen = false, cardKey = DEFAULT_CARD) {
+  const card = CARDS[cardKey];
+  const mapKey = `${cardKey}:${date}`;
+  const cached = S.slots.get(mapKey);
   if (cached && Date.now() - cached.at < SLOT_CACHE_MS && (!showOpen || cached.open)) return cached;
-  const data = await withScout(async (c, csrf) => {
+  const data = await withScout(cardKey, async (c, csrf) => {
     const [cl, cm, free] = await Promise.all([
-      getSlots(c, csrf, 'CL', date, 0),
+      getSlots(c, csrf, card.res, date, 0),
       getSlots(c, csrf, 'CM', date, 0),
-      showOpen ? getSlots(c, csrf, 'CL', date, 1).catch(() => null) : null,
+      showOpen ? getSlots(c, csrf, card.res, date, 1).catch(() => null) : null,
     ]);
     return { cl, cm, at: Date.now(), open: free ? new Set(free.map((x) => x.time)) : cached?.open || null };
   });
-  S.slots.set(date, data);
+  S.slots.set(mapKey, data);
   return data;
 }
 
@@ -311,14 +453,15 @@ function cmCandidates(cmSlots, clSlot) {
 
 // ── Site operations ────────────────────────────────────
 // The session's party size must equal the ticket count, or the cart comes out broken.
-async function newSession(qty, { direct = false } = {}) {
+async function newSession(qty, { direct = false, card = CARDS[DEFAULT_CARD], owner = null } = {}) {
   const proxyUrl = direct ? null : nextProxy();
-  const client = makeClient(proxyUrl);
+  const client = makeClient(proxyUrl, accountBytes);
+  client.owner = owner;
   try {
-    const { csrf } = await openSession(client, { adults: qty });
+    const { csrf } = await openSession(client, { adults: qty, card });
     if (proxyUrl) { S.proxyFails = 0; S.proxyWarned = false; }
     return {
-      client, csrf, proxyUrl, qty,
+      client, csrf, proxyUrl, qty, card,
       bornAt: Date.now(), maxAge: SESSION_MAX_MS * (0.8 + 0.4 * Math.random()),
     };
   } catch (e) {
@@ -334,11 +477,12 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 // session holds after the call, including holds made by earlier (even failed) requests.
 // `ok` means the site answered normally; ok with no codes is a real "full".
 async function addToCart(sess, date, area, slot, qty) {
+  const areas = (sess.card || CARDS[DEFAULT_CARD]).areas;
   const r = await sess.client.http('POST', `${BASE}/${LOC}/vouchers/create_or_update`, {
     headers: xhrHeaders(sess.csrf),
     form: {
       buy_area: area, buy_reservation_date: dmy(date), buy_group_name: slot.id,
-      buy_products: `${AREAS[area].code}_${qty}`, multibook: 'multitickets',
+      buy_products: `${areas[area].code}_${qty}`, multibook: 'multitickets',
     },
   });
   let j = null;
@@ -357,7 +501,8 @@ async function addToCart(sess, date, area, slot, qty) {
 // leaves the seats locked in a session nobody uses until the 15 minutes run out.
 async function deleteCodes(sess, codes) {
   if (!sess?.client || !codes?.length) return;
-  await Promise.all(['CL', 'CM'].map(async (area) => {
+  const res = (sess.card || CARDS[DEFAULT_CARD]).res;
+  await Promise.all([res, 'CM'].map(async (area) => {
     for (let i = 0; i < 3; i++) {
       try {
         const r = await sess.client.http('POST', `${BASE}/${LOC}/vouchers/delete_reservations`, {
@@ -377,7 +522,7 @@ async function deleteCodes(sess, codes) {
 async function releaseFast(sess, codes) {
   try {
     const r = await sess.client.http('POST', `${BASE}/${LOC}/vouchers/delete_reservations`, {
-      headers: xhrHeaders(sess.csrf), form: { reservations: codes.join('**'), buy_area: 'CL' },
+      headers: xhrHeaders(sess.csrf), form: { reservations: codes.join('**'), buy_area: (sess.card || CARDS[DEFAULT_CARD]).res },
     });
     const still = reservationCodes(JSON.parse(r.text).html);
     if (r.status === 200 && !codes.some((c) => still.includes(c))) return;
@@ -426,9 +571,9 @@ const othersRushing = (job) => S.jobs.some((j) => j !== job && rushing(j));
 const checkoutBusy = () => S.jobs.some((j) => j.state === 'held' && Date.now() - j.lastProxyAt < 60e3);
 
 // ── Jobs ───────────────────────────────────────────────
-function makeJob({ date, clSlot, cmSlots, qty }) {
+function makeJob({ date, clSlot, cmSlots, qty, card = DEFAULT_CARD }) {
   return {
-    id: 0, token: newToken(), date, clSlot, cmSlots, qty,
+    id: 0, token: newToken(), date, clSlot, cmSlots, qty, card: CARDS[card] ? card : DEFAULT_CARD,
     state: 'hunting', gen: 0, huntReason: 'new',
     attempts: 0, prevAttempts: 0, startedAt: Date.now(), lastResult: '—', lastMs: 0, bad: 0, msgs: [],
     client: null, csrf: null, proxyUrl: null, cmSlot: null, codes: [], heldAt: 0, cart: null,
@@ -440,18 +585,18 @@ function makeJob({ date, clSlot, cmSlots, qty }) {
   };
 }
 
-const jobName = (job) => `${job.qty}× ${job.date} ${job.clSlot.time}`;
+const jobName = (job) => `${job.qty}× ${job.date} ${job.clSlot.time}${(job.card && job.card !== DEFAULT_CARD) ? ` [${CARDS[job.card].label}]` : ''}`;
 const liveJobs = () => S.jobs.filter((j) => j.state !== 'done');
 const heldJobs = () => S.jobs.filter((j) => j.state === 'held');
 const huntingJobs = () => S.jobs.filter((j) => j.state === 'hunting' || j.state === 'securing');
 
-async function startJob(date, clSlot, qty) {
+async function startJob(date, clSlot, qty, cardKey = DEFAULT_CARD) {
   if (isPast(date, clSlot.time)) throw new Error(`${date} ${clSlot.time} is already in the past`);
-  const day = await fetchSlots(date);
+  const day = await fetchSlots(date, false, cardKey);
   if (!cmCandidates(day.cm, clSlot).length) {
     throw new Error(`No Carcere time is ${CM_GAP_MIN}+ min before ${clSlot.time}`);
   }
-  const job = makeJob({ date, clSlot, cmSlots: day.cm, qty });
+  const job = makeJob({ date, clSlot, cmSlots: day.cm, qty, card: cardKey });
   job.id = S.nextId++;
   S.jobs.push(job);
   log(`🎯 Hunting ${jobName(job)}`);
@@ -549,7 +694,7 @@ async function huntWorker(job, gen, sess, { after, delay, extra, rehold }) {
     try {
       // (Re-hold shooters are exempt: replacing one now would make it miss its moment.)
       if (sess && !strikes && !rehold && Date.now() - sess.bornAt > sess.maxAge) { sess.client.close(); sess = null; }
-      if (!sess) sess = await newSession(want);
+      if (!sess) sess = await newSession(want, { card: cardOf(job), owner: job.id });
       const rush = rushing(job);
       if (!rush) {
         while (mine() && othersRushing(job)) await sleep(50);
@@ -562,7 +707,7 @@ async function huntWorker(job, gen, sess, { after, delay, extra, rehold }) {
         if (!mine() || (!strikes && quitting())) break;
         t0 = Date.now();
         if (!suspectAt) suspectAt = t0;
-        r = await addToCart(sess, job.date, 'CL', job.clSlot, want);
+        r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, want);
       } finally {
         if (!rush) release();
       }
@@ -691,7 +836,7 @@ async function prepareTeam(job) {
   while (job.team.length < TEAM_SIZE && job.state === 'held' && !S.stopping) {
     const t0 = Date.now();
     try {
-      const sess = await newSession(job.have, { direct: REHOLD_DIRECT });
+      const sess = await newSession(job.have, { direct: REHOLD_DIRECT, card: cardOf(job), owner: job.id });
       sess.openMs = Date.now() - t0;
       if (job.state !== 'held') { sess.client.close(); break; }
       job.team.push(sess);
@@ -728,7 +873,7 @@ async function catchupBurst(job) {
   const want = job.have || job.qty;
   const warm = [];
   for (let i = 0; i < TEAM_SIZE; i++) {
-    try { warm.push(await newSession(want)); } catch (e) { noteError(e); }
+    try { warm.push(await newSession(want, { card: cardOf(job), owner: job.id })); } catch (e) { noteError(e); }
   }
   if (job.state !== 'hunting') { warm.forEach((x) => x.client.close()); return; }
   log(`⏰ ${jobName(job)}: catchup burst — ${warm.length} extra shooters for ${CATCHUP_RUSH_MS / 1000}s`);
@@ -781,7 +926,7 @@ function withCart(job, fn) {
 async function setPax(sess, n) {
   const r = await sess.client.http('POST', `${BASE}/${LOC}/cards/set_pax`, {
     form: {
-      utf8: '✓', authenticity_token: sess.csrf, card: CARD_ID, locale: LOC, max_limit: 7, min_limit: 0,
+      utf8: '✓', authenticity_token: sess.csrf, card: (sess.card || CARDS[DEFAULT_CARD]).id, locale: LOC, max_limit: 7, min_limit: 0,
       adult: n, child: 0, student: 0, newborn: 0, commit: 'Acquista',
     },
   });
@@ -804,12 +949,12 @@ async function cartInfo(sess) {
 // Call it inside withCart.
 async function cleanCart(job) {
   if (!job.client) return null;
-  const sess = { client: job.client, csrf: job.csrf };
+  const sess = { client: job.client, csrf: job.csrf, card: cardOf(job) };
   let info = await cartInfo(sess);
   const extra = info.people - job.have;
   if (extra > 0) {
     const r = await sess.client.http('POST', `${BASE}/${LOC}/vouchers/delete_item`, {
-      form: { utf8: '✓', authenticity_token: sess.csrf, code: CARD_CODE, qta: extra },
+      form: { utf8: '✓', authenticity_token: sess.csrf, code: cardOf(job).code, qta: extra },
     });
     if (r.status !== 302) throw new Error(`delete_item answered HTTP ${r.status}`);
     info = await cartInfo(sess);
@@ -850,7 +995,7 @@ function recheckCart(job) {
     const s = await withCart(job, () => settleCart(job, job.codes)).catch(() => null);
     if (!s || job.state !== 'held' || job.client !== client) return;
     if (s.gone) {
-      await deleteCodes({ client: job.client, csrf: job.csrf }, job.codes);
+      await deleteCodes({ client: job.client, csrf: job.csrf, card: cardOf(job) }, job.codes);
       lostHold(job, `the cart lost the re-held seats (${s.why})`);
       return;
     }
@@ -866,7 +1011,7 @@ async function seatsFree(job, max) {
   const listed = async (p) => {
     await acquire();
     try {
-      const slots = await withScout((c, csrf) => getSlots(c, csrf, 'CL', job.date, p));
+      const slots = await withScout(cardOf(job).key, (c, csrf) => getSlots(c, csrf, cardOf(job).res, job.date, p));
       return slots.some((s) => s.time === job.clSlot.time);
     } finally {
       release();
@@ -897,11 +1042,11 @@ async function partialScout(job, gen, { max, firstDelay = PROBE_MS, partialOnly 
     log(`🔎 ${jobName(job)}: ${k} seat(s) free right now — taking them`);
     let sess = null;
     try {
-      sess = await newSession(k);
+      sess = await newSession(k, { card: cardOf(job), owner: job.id });
       await acquire();
       let r;
       const t0 = Date.now();
-      try { r = await addToCart(sess, job.date, 'CL', job.clSlot, k); } finally { release(); }
+      try { r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, k); } finally { release(); }
       if (!r.codes.length) continue;
       if (!mine()) { await deleteCodes(sess, r.codes); continue; }
       job.state = 'securing';
@@ -929,7 +1074,7 @@ function startTopUp(job) {
 // still missing; every 15s it checks whether a smaller number is free and takes that.
 async function topUp(job) {
   const client = job.client;
-  const sess = { client, csrf: job.csrf };
+  const sess = { client, csrf: job.csrf, card: cardOf(job) };
   const on = () => job.state === 'held' && job.client === client && !job.busy && !job.paying
     && !S.stopping && job.have < job.qty;
   let armed = 0;
@@ -971,7 +1116,7 @@ async function topUp(job) {
         }
         await acquire();
         let r;
-        try { r = await addToCart(sess, job.date, 'CL', job.clSlot, want); } finally { release(); }
+        try { r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, want); } finally { release(); }
         job.topTries++;
         if (!r.ok) throw new Error(r.why);
         job.topLast = 'full';
@@ -1139,7 +1284,7 @@ function reholdDone() {
 // reservations were already released when it failed.
 async function renewInPlace(job, { inPlace = true } = {}) {
   return withCart(job, async () => {
-    const sess = { client: job.client, csrf: job.csrf };
+    const sess = { client: job.client, csrf: job.csrf, card: cardOf(job) };
     const n = job.have;
     const old = [...job.codes];
     const fresh = (info) => info.codes.filter((c) => !old.includes(c));
@@ -1168,7 +1313,7 @@ async function renewInPlace(job, { inPlace = true } = {}) {
       }
       // One question to the site says whether the slot has n spare seats. Without them
       // the leapfrog cannot work, and trying it anyway costs five requests.
-      const spare = await withScout((c, csrf) => getSlots(c, csrf, 'CL', job.date, n))
+      const spare = await withScout(cardOf(job).key, (c, csrf) => getSlots(c, csrf, cardOf(job).res, job.date, n))
         .then((slots) => slots.some((x) => x.time === job.clSlot.time), () => false);
       mark('spare?');
       // No spare seats and a team is ready: the hand-over to the team is faster and
@@ -1180,7 +1325,7 @@ async function renewInPlace(job, { inPlace = true } = {}) {
         await setPax(sess, n);
         job.pending = n;
         bookedAt = Date.now();
-        await addToCart(sess, job.date, 'CL', job.clSlot, n).catch(() => null);
+        await addToCart(sess, job.date, cardOf(job).res, job.clSlot, n).catch(() => null);
         info = await cartInfo(sess);
         mark('leapfrog shot');
       }
@@ -1209,7 +1354,7 @@ async function renewInPlace(job, { inPlace = true } = {}) {
         const cms = [job.cmSlot, ...cmCandidates(job.cmSlots, job.clSlot).filter((s) => s.time !== job.cmSlot.time)];
         for (let i = 0; i < 12 && !made.length; i++) {
           bookedAt = Date.now();
-          const r = await addToCart(sess, job.date, 'CL', job.clSlot, n).catch(() => null);
+          const r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, n).catch(() => null);
           made = (r?.codes || []).filter((c) => !old.includes(c));
           if (!made.length) await sleep(300);
         }
@@ -1289,14 +1434,14 @@ async function swapToFreshSessions(job) {
   clearTimeout(job.teamTimer);
   log(`🔄 Re-holding ${job.have} of ${jobName(job)}: ${warm.length ? `handing over to ${warm.length} prepared shooters` : `preparing ${RUSH_SHOTS} sessions`}...`);
   for (let i = warm.length; i < (warm.length >= 2 ? 0 : RUSH_SHOTS) && usable() && left() > 45e3; i++) {
-    const opening = newSession(job.have).catch((e) => { noteError(e); return null; });
+    const opening = newSession(job.have, { card: cardOf(job), owner: job.id }).catch((e) => { noteError(e); return null; });
     const sess = await Promise.race([opening, sleep(left() - 45e3).then(() => undefined)]);
     if (sess === undefined) opening.then((late) => late?.client.close());
     else if (sess) warm.push(sess);
     else await sleep(1000);
   }
   if (!usable()) { warm.forEach((s) => s.client.close()); return; }
-  const old = { client: job.client, csrf: job.csrf };
+  const old = { client: job.client, csrf: job.csrf, card: cardOf(job) };
   const oldCodes = job.codes;
   job.client = null;
   job.codes = [];
@@ -1359,7 +1504,7 @@ async function stopJob(job, { keep = false, head } = {}) {
   saveState();
   await job.topping;
   await job.chain;
-  if (wasHeld && !keep) await deleteCodes({ client: job.client, csrf: job.csrf }, job.codes);
+  if (wasHeld && !keep) await deleteCodes({ client: job.client, csrf: job.csrf, card: cardOf(job) }, job.codes);
   if (job.client) job.client.close();
   const title = head || (wasHeld ? '❌ <b>Released</b>' : '⏹ <b>Hunt stopped</b>');
   log(`${title.replace(/<[^>]+>/g, '').split('\n')[0]} — ${jobName(job)}`);
@@ -1484,7 +1629,9 @@ let tick = 0;
 function statusTicker() {
   tick++;
   const hunting = huntingJobs();
-  const every = Math.max(5, 3 * hunting.length);
+  // Telegram edits are throttled hard (the rate-limiter caps bursts anyway): a job's
+  // status message refreshes at most every ~this many 2s ticks.
+  const every = Math.max(15, 5 * hunting.length);
   for (const job of hunting) {
     const rate = (job.attempts - job.prevAttempts) / 2;
     job.prevAttempts = job.attempts;
@@ -1543,10 +1690,11 @@ async function maintain() {
         await stopJob(job, { keep: !!job.paying, head: '⌛ <b>Slot time has passed</b> — job ended' });
       }
     }
-    for (const date of new Set(huntingJobs().map((j) => j.date))) {
+    for (const key of new Set(huntingJobs().map((j) => `${j.card || DEFAULT_CARD}|${j.date}`))) {
+      const [cardKey, date] = [key.slice(0, key.indexOf('|')), key.slice(key.indexOf('|') + 1)];
       let day;
-      try { day = await fetchSlots(date); } catch { continue; }
-      for (const job of huntingJobs().filter((j) => j.date === date)) {
+      try { day = await fetchSlots(date, false, cardKey); } catch { continue; }
+      for (const job of huntingJobs().filter((j) => j.date === date && (j.card || DEFAULT_CARD) === cardKey)) {
         const cl = day.cl.find((s) => s.time === job.clSlot.time);
         if (cl && cl.id !== job.clSlot.id) {
           log(`ℹ️ ${jobName(job)}: the site changed the slot id — following it`);
@@ -1595,6 +1743,19 @@ function startCheckoutProxy() {
     const sitePath = m[2] || `/${LOC}/vouchers/checkout`;
     const cookieStr = Object.entries(client.jar).map(([k, v]) => `${k}=${v}`).join('; ');
     const base = checkoutLink(job);
+
+    // Poll endpoint: the browser checks whether the payment landed.
+    if (req.method === 'GET' && sitePath === '/pay-status') {
+      (job.paying ? paidBySite(client) : Promise.resolve(false)).then((paid) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ paid, paying: !!job.paying }));
+      }).catch(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ paid: false, paying: !!job.paying }));
+      });
+      return;
+    }
+
     // Re-holding stops the instant the pay form is submitted, before the site answers.
     const payPost = req.method === 'POST' && /\/vouchers\/pay(\?|\/|$)/.test(sitePath) && !job.paying;
     if (payPost) { job.paying = Date.now(); clearTimeout(job.timer); }
@@ -1657,6 +1818,41 @@ function startCheckoutProxy() {
               if (!back) tgNotify(`⚠️ <b>${jobName(job)}</b>: the site rejected the pay form (HTTP ${proxyRes.statusCode}).\nOpen the cart again with 🛒 and retry; the tickets are still held.`);
             } else {
               announcePayStarted(job);
+              // Nexi redirect: serve an interstitial that opens Nexi and polls for success.
+              const nexiUrl = proxyRes.headers.location || '';
+              if (nexiUrl.startsWith('http')) {
+                if (job.client === client) {
+                  for (const c of [].concat(proxyRes.headers['set-cookie'] || [])) {
+                    const [kv] = c.split(';');
+                    const i = kv.indexOf('=');
+                    if (i > 0) client.jar[kv.slice(0, i).trim()] = kv.slice(i + 1).trim();
+                  }
+                }
+                const statusUrl = `/${job.token}/pay-status`;
+                const interstitial = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pagamento in corso</title>
+<style>*{margin:0;padding:0;box-sizing:border-box}body{font-family:system-ui,sans-serif;background:#1a1a2e;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:16px}
+.card{background:#16213e;border-radius:12px;padding:32px;max-width:420px;width:100%}.spinner{width:40px;height:40px;border:4px solid rgba(255,255,255,.2);border-top-color:#e2b714;border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 20px}
+@keyframes spin{to{transform:rotate(360deg)}}.done{display:none}.done.show{display:block}.waiting.hide{display:none}h2{margin-bottom:12px}p{color:#ccc;margin-bottom:16px;line-height:1.5}
+.btn{display:inline-block;background:#e2b714;color:#000;text-decoration:none;padding:12px 24px;border-radius:8px;font-weight:600;margin-top:12px}
+.code{font-size:1.3em;font-weight:700;letter-spacing:2px;color:#e2b714;margin:8px 0}</style></head><body>
+<div class="card">
+<div class="waiting"><div class="spinner"></div><h2>Pagamento in corso…</h2>
+<p>Completa il pagamento nella finestra di Nexi.<br>Questa pagina si aggiorna da sola.</p>
+<a class="btn" href="${nexiUrl.replace(/"/g, '&quot;')}" target="_blank" rel="noopener">Apri Nexi ↗</a></div>
+<div class="done"><h2>✅ Il tuo acquisto è andato a buon fine</h2>
+<p>Il pagamento è stato confermato.</p><div id="codes"></div></div></div>
+<script>
+setTimeout(function(){location.href=${JSON.stringify(nexiUrl)}},1500);
+(function poll(){fetch(${JSON.stringify(statusUrl)}).then(function(r){return r.json()}).then(function(d){
+if(d.paid){document.querySelector('.waiting').classList.add('hide');document.querySelector('.done').classList.add('show')}
+else if(d.paying){setTimeout(poll,5000)}
+}).catch(function(){setTimeout(poll,5000)})})();
+</script></body></html>`;
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(interstitial) });
+                res.end(interstitial);
+                return;
+              }
             }
           }
 
@@ -1804,17 +2000,17 @@ function startTunnel() {
 }
 
 // ── Markers shared by CLI and Telegram ─────────────────
-function dayMarks(date) {
-  const jobs = liveJobs().filter((j) => j.date === date);
+function dayMarks(date, cardKey = DEFAULT_CARD) {
+  const jobs = liveJobs().filter((j) => j.date === date && (j.card || DEFAULT_CARD) === cardKey);
   const held = jobs.filter((j) => j.state === 'held').length;
   const hunting = jobs.length - held;
-  return `${S.calendarAt && !S.excluded.has(date) ? ' 🟢' : ''}${hunting ? ` 🎯${hunting}` : ''}${held ? ` ✅${held}` : ''}`;
+  return `${calAt(cardKey) && !excludedFor(cardKey).has(date) ? ' 🟢' : ''}${hunting ? ` 🎯${hunting}` : ''}${held ? ` ✅${held}` : ''}`;
 }
 
-function slotMarks(date, clSlot, cmSlots) {
+function slotMarks(date, clSlot, cmSlots, cardKey = DEFAULT_CARD) {
   if (isPast(date, clSlot.time)) return ' ⌛';
   if (!cmCandidates(cmSlots, clSlot).length) return ' ⛔';
-  const jobs = liveJobs().filter((j) => j.date === date && j.clSlot.time === clSlot.time);
+  const jobs = liveJobs().filter((j) => j.date === date && j.clSlot.time === clSlot.time && (j.card || DEFAULT_CARD) === cardKey);
   const held = jobs.filter((j) => j.state === 'held').length;
   const hunting = jobs.length - held;
   return `${hunting ? ' 🎯' : ''}${held ? ' ✅' : ''}`;
@@ -1852,7 +2048,7 @@ async function cliMain() {
 }
 
 async function cliDates() {
-  if (!S.calendarAt) await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
+  if (!calAt()) await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
   for (;;) {
     const days = upcomingDays();
     console.log('\nDays (🟢 = the site shows availability; the others are sold out or closed, still huntable):');
@@ -1916,18 +2112,84 @@ function mainMenuText() {
 
 function mainMenuKb() {
   return { inline_keyboard: [
-    [{ text: '📅 Dates', callback_data: 'dates_0' }, { text: `🎯 Jobs (${liveJobs().length})`, callback_data: 'jobs' }],
-    [{ text: '🔄 Refresh calendar', callback_data: 'ref' }],
+    [{ text: '🎫 New hunt', callback_data: 'cards' }, { text: `🎯 Jobs (${liveJobs().length})`, callback_data: 'jobs' }],
+    [{ text: '📊 Consumption', callback_data: 'cons' }, { text: '🔄 Refresh calendar', callback_data: 'ref' }],
   ] };
 }
 
-function datesKb(page) {
+const fmtData = (bytes) => { const m = mb(bytes); return m >= 1000 ? `${(m / 1000).toFixed(2)} GB` : `${m.toFixed(1)} MB`; };
+
+const fmtMB = (m) => (m >= 1000 ? `${(m / 1000).toFixed(2)} GB` : `${m.toFixed(0)} MB`);
+const fmtRunway = (hrs) => (hrs < 48 ? `${hrs.toFixed(0)} hr` : `${(hrs / 24).toFixed(1)} days`);
+
+function consumptionText() {
+  const b = S.proxyBytes;
+  const ev = S.evomi;
+  const hunting = huntingJobs().length;
+  const realRate = evomiRateMBh(); // MB/hr from actual balance drop, or null until enough samples
+  const used = ev.startMb != null && ev.mb != null ? ev.startMb - ev.mb : null;
+
+  let t = '📊 <b>Proxy consumption</b> (Evomi — real)\n';
+  t += '\n<b>Overall</b>\n';
+  if (!EVOMI_API_KEY) {
+    t += '• Evomi API not configured — only the rough internal meter is available.\n';
+  } else if (ev.mb == null) {
+    t += `• ${ev.err ? `Evomi API error: ${esc(ev.err)}` : 'loading balance…'}\n`;
+  } else {
+    t += `• Remaining: <b>${(ev.mb / 1024).toFixed(2)} GB</b> (${Math.round(ev.mb).toLocaleString('en')} MB)\n`;
+    t += `• Used this session: <b>${used != null && used > 0 ? fmtMB(used) : '—'}</b>\n`;
+    if (realRate == null) {
+      t += '• Rate: measuring… (needs ~6 min of balance history)\n';
+    } else if (realRate < 0.5) {
+      t += `• Rate now: <b>~0 MB/hr</b>${hunting ? '' : ' (nothing hunting)'}\n`;
+    } else {
+      t += `• Rate now: <b>${fmtMB(realRate)}/hr</b> · ~${(realRate * 24 / 1000).toFixed(1)} GB/day\n`;
+      t += `• Runway: <b>${fmtRunway(ev.mb / realRate)}</b> left at this rate\n`;
+    }
+    const age = Math.round((Date.now() - ev.at) / 1000);
+    t += `<i>(balance ${age < 90 ? `${age}s` : `${Math.round(age / 60)}m`} old)</i>\n`;
+  }
+  t += `• ${hunting} hunting · ${heldJobs().length} held\n`;
+
+  // Per-job split: the real session total shared out by each job's app-layer proportion
+  // (held jobs cost ~0 ongoing — the figure is their acquisition cost while hunting).
+  const appTotal = Object.values(b.byOwner).reduce((s, v) => s + v, 0) || 1;
+  const rows = liveJobs()
+    .map((j) => ({ j, share: (b.byOwner[j.id] || 0) / appTotal }))
+    .filter((x) => x.share > 0.005)
+    .sort((a, c) => c.share - a.share);
+  if (rows.length) {
+    t += '\n<b>Per job</b> (share of this session, approx)\n';
+    for (const { j, share } of rows) {
+      const st = j.state === 'held' ? '✅' : '🎯';
+      const card = CARDS[j.card || DEFAULT_CARD].label.split(' ')[0];
+      const jmb = used != null && used > 0 ? ` · ~${fmtMB(used * share)}` : '';
+      t += `${st} ${j.date.slice(5)} ${j.clSlot.time} ${card}: ${(share * 100).toFixed(0)}%${jmb}\n`;
+    }
+  }
+
+  t += '\n<i>Rate/runway are the real Evomi balance drop. Per-job split is proportional (approx). Only hunting burns data; held/re-holds are direct (free).</i>';
+  return t;
+}
+
+const consumptionKb = () => ({ inline_keyboard: [[
+  { text: '🔄 Refresh', callback_data: 'cons' }, { text: '🔙 Menu', callback_data: 'menu' },
+]] });
+
+function cardsKb() {
+  return { inline_keyboard: [
+    ...Object.values(CARDS).map((c) => [{ text: `🎫 ${c.label}`, callback_data: `card_${c.key}` }]),
+    [{ text: '🔙 Menu', callback_data: 'menu' }],
+  ] };
+}
+
+function datesKb(page, cardKey = DEFAULT_CARD) {
   const days = upcomingDays();
   const start = page * PER_PAGE;
   const slice = days.slice(start, start + PER_PAGE);
   const rows = [];
   for (let i = 0; i < slice.length; i += 3) {
-    rows.push(slice.slice(i, i + 3).map((d) => ({ text: d.slice(5) + dayMarks(d), callback_data: `d_${d}` })));
+    rows.push(slice.slice(i, i + 3).map((d) => ({ text: d.slice(5) + dayMarks(d, cardKey), callback_data: `d_${d}` })));
   }
   const nav = [];
   if (page > 0) nav.push({ text: '◀', callback_data: `dates_${page - 1}` });
@@ -1939,12 +2201,21 @@ function datesKb(page) {
 
 const datesPage = (date) => Math.max(0, Math.floor(upcomingDays().indexOf(date) / PER_PAGE));
 const backKb = (data, text = '🔙 Back') => ({ inline_keyboard: [[{ text, callback_data: data }]] });
+const retryKb = (retryData, backData, backText = '🔙 Dates') => ({ inline_keyboard: [[
+  { text: '🔄 Retry', callback_data: retryData }, { text: backText, callback_data: backData },
+]] });
 
-function slotsKb(date, day) {
+// Caps how long a menu load can block before we hand the user a Retry button, so a slow
+// or stalled fetch never leaves the message stuck on "Loading…".
+const withTimeout = (p, ms) => Promise.race([
+  p, new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out after ${Math.round(ms / 1000)}s`)), ms)),
+]);
+
+function slotsKb(date, day, cardKey = DEFAULT_CARD) {
   const rows = [];
   for (let i = 0; i < day.cl.length; i += 3) {
     rows.push(day.cl.slice(i, i + 3).map((s) => ({
-      text: `${openMark(day, s)}${s.time}${slotMarks(date, s, day.cm)}`, callback_data: `s_${date}_${s.time}`,
+      text: `${openMark(day, s)}${s.time}${slotMarks(date, s, day.cm, cardKey)}`, callback_data: `s_${date}_${s.time}`,
     })));
   }
   rows.push([{ text: '🔙 Dates', callback_data: `dates_${datesPage(date)}` }]);
@@ -1960,10 +2231,26 @@ function qtyKb(date, time) {
   ] };
 }
 
-const jobsText = () => '🎯 <b>Jobs</b>\n🎯 hunting · ✅ held';
+const jobsOf = (cardKey) => liveJobs().filter((j) => (j.card || DEFAULT_CARD) === cardKey);
+const jobsText = (cardKey = DEFAULT_CARD) => `🎯 <b>Jobs · ${CARDS[cardKey].label}</b>\n🎯 hunting · ✅ held`;
 
-function jobsKb() {
-  const rows = liveJobs().map((j) => (j.state === 'held'
+// The jobs menu asks which card first, then lists only that card's jobs.
+function jobsCardsText() {
+  return '🎯 <b>Jobs</b>\nPick a card to see its hunts and holds.';
+}
+
+function jobsCardsKb() {
+  return { inline_keyboard: [
+    ...Object.values(CARDS).map((c) => {
+      const n = jobsOf(c.key).length;
+      return [{ text: `🎫 ${c.label} (${n})`, callback_data: `jobsk_${c.key}` }];
+    }),
+    [{ text: '🔙 Menu', callback_data: 'menu' }],
+  ] };
+}
+
+function jobsKb(cardKey = DEFAULT_CARD) {
+  const rows = jobsOf(cardKey).map((j) => (j.state === 'held'
     ? [
       { text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} ${j.have}/${j.qty} · ${ttlStr(j)}`, callback_data: 'noop' },
       { text: '🛒', callback_data: `co_${j.id}` },
@@ -1973,28 +2260,31 @@ function jobsKb() {
       { text: `🎯 ${j.date.slice(5)} ${j.clSlot.time} ×${j.qty} · ${j.attempts.toLocaleString('en')} tries`, callback_data: 'noop' },
       { text: '⏹', callback_data: `stop_${j.id}` },
     ]));
-  if (!rows.length) rows.push([{ text: 'No jobs', callback_data: 'noop' }]);
-  rows.push([{ text: '🔄 Refresh', callback_data: 'jobs' }]);
+  if (!rows.length) rows.push([{ text: 'No jobs for this card', callback_data: 'noop' }]);
+  rows.push([{ text: '🔄 Refresh', callback_data: `jobsk_${cardKey}` }, { text: '🔙 Cards', callback_data: 'jobs' }]);
   rows.push([{ text: '🔙 Menu', callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
 
-async function tgEdit(chatId, text, kb) {
+async function tgEdit(chatId, text, kb, tag = '') {
   const prev = S.menuMsgs[chatId];
   if (prev) {
     const r = await tgSend('editMessageText', {
       chat_id: chatId, message_id: prev, text, reply_markup: kb, parse_mode: 'HTML',
-    }).catch(() => null);
+    }).catch((e) => ({ ok: false, description: `throw:${errText(e)}` }));
     if (!r || !r.ok) {
       const notModified = r?.description?.includes('not modified');
+      log(`📝 tgEdit[${tag}] edit msg ${prev} NOT ok: ${r?.description || 'null'}${notModified ? ' (kept)' : ' → sending new'}`);
       if (!notModified) {
         const r2 = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' });
         S.menuMsgs[chatId] = r2.result?.message_id;
+        if (!r2.ok) log(`📝 tgEdit[${tag}] resend failed: ${r2.description}`);
       }
     }
   } else {
     const r = await tgSend('sendMessage', { chat_id: chatId, text, reply_markup: kb, parse_mode: 'HTML' });
     S.menuMsgs[chatId] = r.result?.message_id;
+    log(`📝 tgEdit[${tag}] no prev → sent msg ${r.result?.message_id} (ok=${r.ok}${r.ok ? '' : ` desc=${r.description}`})`);
   }
 }
 
@@ -2011,36 +2301,45 @@ function authorized(chatId, fromId) {
 }
 
 // The slot list comes from the site each time, so buttons in old messages keep working.
-async function findSlot(date, time) {
-  const day = await fetchSlots(date);
+async function findSlot(date, time, cardKey = DEFAULT_CARD) {
+  const day = await fetchSlots(date, false, cardKey);
   return { day, slot: day.cl.find((s) => s.time === time) };
 }
 
 async function showDates(chatId, page) {
-  if (Date.now() - S.calendarAt > CALENDAR_MAX_MS) {
+  const cardKey = S.pickCard[chatId] || DEFAULT_CARD;
+  if (Date.now() - calAt(cardKey) > CALENDAR_MAX_MS) {
     await tgEdit(chatId, '⏳ Loading calendar...', { inline_keyboard: [] });
-    await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
+    try { await withTimeout(refreshCalendar(cardKey), 25000); } catch (e) {
+      await tgEdit(chatId, `⚠️ Calendar slow to load (${esc(noteError(e))}).`, retryKb('dates_0', 'menu', '🔙 Menu'));
+      return;
+    }
   }
   await tgEdit(chatId,
-    `📅 <b>All days</b> (next ${SCAN_DAYS})\n🟢 the site shows availability · no mark = sold out or closed, still huntable`,
-    datesKb(page));
+    `📅 <b>${CARDS[cardKey].label}</b> — all days (next ${SCAN_DAYS})\n🟢 the site shows availability · no mark = sold out or closed, still huntable`,
+    datesKb(page, cardKey));
 }
 
 async function showDay(chatId, date) {
-  await tgEdit(chatId, `⏳ Loading ${date}...`, { inline_keyboard: [] });
+  const cardKey = S.pickCard[chatId] || DEFAULT_CARD;
+  log(`🔎 showDay ${date} card=${cardKey} chat=${chatId} — loading`);
+  await tgEdit(chatId, `⏳ Loading ${date}...`, { inline_keyboard: [] }, 'loading');
   let day;
-  try { day = await fetchSlots(date, true); } catch (e) {
-    await tgEdit(chatId, `⚠️ Could not load ${date}: ${esc(noteError(e))}`, backKb(`dates_${datesPage(date)}`, '🔙 Dates'));
+  try { day = await withTimeout(fetchSlots(date, true, cardKey), 20000); } catch (e) {
+    log(`🔎 showDay ${date}: fetch FAILED/timeout — ${errText(e)}`);
+    await tgEdit(chatId, `⚠️ Could not load ${date}: ${esc(noteError(e))}`, retryKb(`d_${date}`, `dates_${datesPage(date)}`));
     return;
   }
+  log(`🔎 showDay ${date}: fetched ${day.cl.length} slots — rendering`);
   if (!day.cl.length) {
     await tgEdit(chatId, `📅 ${date} — closed, the site has no time slots for it`, backKb(`dates_${datesPage(date)}`, '🔙 Dates'));
     return;
   }
   await tgEdit(chatId,
-    `📅 <b>${date}</b>${S.excluded.has(date) ? ' — sold out or closed on the site' : ''}\n` +
+    `📅 <b>${date}</b> · ${CARDS[cardKey].label}${excludedFor(cardKey).has(date) ? ' — sold out or closed on the site' : ''}\n` +
     `All ${day.cl.length} Colosseo times. Tap one to hunt it.\n🟢 has a free seat right now · ⛔ no Carcere time ${CM_GAP_MIN}+ min before · ⌛ passed`,
-    slotsKb(date, day));
+    slotsKb(date, day, cardKey), 'slots');
+  log(`🔎 showDay ${date}: rendered OK`);
 }
 
 // Buttons on job messages and in the jobs list.
@@ -2079,7 +2378,7 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
     return jobAction('co', job, chatId, msgId, fromMenu);
   }
   if (act === 'keep') {
-    if (fromMenu) await tgEdit(chatId, jobsText(), jobsKb());
+    if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
     else await setButtons(ownMsg ? (job.state === 'held' ? heldKb(job) : stopKb(job)) : payKb(job));
     return;
   }
@@ -2099,13 +2398,14 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
   } else {
     await stopJob(job);
   }
-  if (fromMenu) await tgEdit(chatId, jobsText(), jobsKb());
+  if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
 }
 
 async function handleCallback(q) {
   const d = q.data || '';
   const chatId = q.message?.chat?.id;
   if (!chatId) return;
+  log(`📲 callback "${d}" from chat ${chatId}`);
   if (!authorized(chatId, q.from?.id)) {
     await tgSend('answerCallbackQuery', { callback_query_id: q.id, text: 'Not authorized' }).catch(() => {});
     return;
@@ -2118,7 +2418,7 @@ async function handleCallback(q) {
   if (jb) {
     const job = S.jobs.find((j) => j.id === Number(jb[2]) && j.state !== 'done');
     if (job) return jobAction(jb[1], job, chatId, msgId, fromMenu);
-    if (fromMenu) return tgEdit(chatId, jobsText(), jobsKb());
+    if (fromMenu) return tgEdit(chatId, jobsCardsText(), jobsCardsKb());
     await tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: '⚪ This job is no longer active.' }).catch(() => {});
     return;
   }
@@ -2126,14 +2426,20 @@ async function handleCallback(q) {
   let m;
   if (d === 'menu') {
     await tgEdit(chatId, mainMenuText(), mainMenuKb());
+  } else if (d === 'cards') {
+    await tgEdit(chatId, '🎫 <b>Pick a card</b>', cardsKb());
+  } else if ((m = d.match(/^card_(\w+)$/)) && CARDS[m[1]]) {
+    S.pickCard[chatId] = m[1];
+    await showDates(chatId, 0);
   } else if (d.startsWith('dates_')) {
     await showDates(chatId, parseInt(d.split('_')[1]) || 0);
   } else if ((m = d.match(/^d_(\d{4}-\d\d-\d\d)$/))) {
     await showDay(chatId, m[1]);
   } else if ((m = d.match(/^s_(\d{4}-\d\d-\d\d)_(\d\d:\d\d)$/))) {
     const [, date, time] = m;
+    const cardKey = S.pickCard[chatId] || DEFAULT_CARD;
     let found;
-    try { found = await findSlot(date, time); } catch (e) {
+    try { found = await findSlot(date, time, cardKey); } catch (e) {
       await tgEdit(chatId, `⚠️ Could not load ${date}: ${esc(noteError(e))}`, backKb(`d_${date}`));
       return;
     }
@@ -2147,21 +2453,27 @@ async function handleCallback(q) {
     const [, date, time] = m;
     const qty = Number(m[3]);
     if (!(qty >= 1 && qty <= MAX_QTY)) return;
+    const cardKey = S.pickCard[chatId] || DEFAULT_CARD;
     // A double tap must not start the same hunt twice.
-    const key = `${chatId}|${date}|${time}|${qty}`;
+    const key = `${chatId}|${cardKey}|${date}|${time}|${qty}`;
     if (S.lastStart?.key === key && Date.now() - S.lastStart.at < 5000) return;
     S.lastStart = { key, at: Date.now() };
     try {
-      const { slot } = await findSlot(date, time);
+      const { slot } = await findSlot(date, time, cardKey);
       if (!slot) throw new Error('The site no longer lists this time');
-      await startJob(date, slot, qty);
+      await startJob(date, slot, qty, cardKey);
     } catch (e) {
       await tgEdit(chatId, `⚠️ Could not start: ${esc(noteError(e))}`, backKb(`d_${date}`));
       return;
     }
     await showDay(chatId, date);
   } else if (d === 'jobs') {
-    await tgEdit(chatId, jobsText(), jobsKb());
+    await tgEdit(chatId, jobsCardsText(), jobsCardsKb());
+  } else if ((m = d.match(/^jobsk_(\w+)$/)) && CARDS[m[1]]) {
+    await tgEdit(chatId, jobsText(m[1]), jobsKb(m[1]));
+  } else if (d === 'cons') {
+    await refreshEvomiBalance();
+    await tgEdit(chatId, consumptionText(), consumptionKb());
   } else if (d === 'ref') {
     await tgEdit(chatId, '⏳ Refreshing...', { inline_keyboard: [] });
     await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
@@ -2178,7 +2490,11 @@ async function handleCommand(msg) {
     await tgEdit(chatId, mainMenuText(), mainMenuKb());
   } else if (cmd === '/jobs' || cmd === '/holds') {
     S.menuMsgs[chatId] = null;
-    await tgEdit(chatId, jobsText(), jobsKb());
+    await tgEdit(chatId, jobsCardsText(), jobsCardsKb());
+  } else if (cmd === '/usage' || cmd === '/consumption') {
+    S.menuMsgs[chatId] = null;
+    await refreshEvomiBalance();
+    await tgEdit(chatId, consumptionText(), consumptionKb());
   } else if (cmd === '/refresh') {
     S.menuMsgs[chatId] = null;
     await tgEdit(chatId, '⏳ Refreshing...', { inline_keyboard: [] });
@@ -2220,7 +2536,7 @@ async function cleanup() {
   await Promise.race([Promise.allSettled([...S.workers]), sleep(25000)]);
   saveState();
   log(`Saved ${liveJobs().length} job(s) for restore`);
-  if (S.scoutClient) S.scoutClient.close();
+  for (const k in S.scouts) if (S.scouts[k]) S.scouts[k].client.close();
   process.exit(0);
 }
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, cleanup);
@@ -2251,18 +2567,34 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
   await loadState();
   setInterval(statusTicker, 2000);
   setInterval(() => maintain().catch((e) => log(`⚠️ Maintenance: ${errText(e)}`)), 60e3);
+  // Keep each card's scout session alive and its calendar fresh (opening a session takes
+  // ~7s), so the menu never has to do it while the user waits. Runs under CALENDAR_MAX_MS.
+  setInterval(() => {
+    for (const key of Object.keys(CARDS)) refreshCalendar(key).catch((e) => log(`⚠️ Calendar [${key}] warm: ${errText(e)}`));
+  }, 20 * 60e3);
+  // Keep the real Evomi balance reasonably fresh in the background.
+  if (EVOMI_API_KEY) {
+    refreshEvomiBalance(true).catch(() => {});
+    setInterval(() => refreshEvomiBalance(true).catch(() => {}), 2 * 60e3);
+  }
 
   if (TOKEN) {
     S.offset = await drainUpdates(TOKEN);
     await tgSend('setMyCommands', { commands: [
       { command: 'menu', description: 'Open sniper menu' },
       { command: 'jobs', description: 'Hunting and held jobs' },
+      { command: 'usage', description: 'Proxy consumption' },
       { command: 'refresh', description: 'Refresh calendar' },
     ] });
     tgPollLoop();
     await tgEdit(S.owner, `${mainMenuText()}\nBot started`, mainMenuKb());
   }
 
-  await refreshCalendar().catch((e) => log(`⚠️ Calendar fetch failed: ${errText(e)} — use Refresh`));
+  // Warm the default card's calendar first (the CLI below uses it), then the others in
+  // the background, so opening either card in the menu is instant from the start.
+  await refreshCalendar(DEFAULT_CARD).catch((e) => log(`⚠️ Calendar fetch failed: ${errText(e)} — use Refresh`));
+  for (const key of Object.keys(CARDS)) {
+    if (key !== DEFAULT_CARD) refreshCalendar(key).catch((e) => log(`⚠️ Calendar [${key}]: ${errText(e)} — use Refresh`));
+  }
   await cliMain();
 })().catch((e) => { console.error(`Fatal: ${errText(e)}`); process.exit(1); });
