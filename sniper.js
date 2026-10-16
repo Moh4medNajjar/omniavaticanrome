@@ -38,7 +38,13 @@ const TEAM_LEAD_MS = 4 * 60e3;
 const CATCHUP_AT_MS = 14.5 * 60e3;
 const CATCHUP_RUSH_MS = 75e3;
 const GAP_MS = Math.max(0, Number(process.env.SNIPE_GAP_MS || 0));
-const KEEPALIVE_MS = Number(process.env.REHOLD_SEC || 780) * 1000;
+// Every read of a cart page restarts the site's 15-min timer for that cart (measured on
+// 2026-10-16: two holds kept 77 and 71 min on reads alone, each freed exactly 15 min after
+// its last read), and the minute check (checkHeldJobs) reads every held cart. So the
+// re-hold, which frees the seats for about a second, is only a safety net now: once an
+// hour, under the 77 min proven. It used to run every 13 min, ~90 release moments an
+// hour for 20 carts.
+const KEEPALIVE_MS = Number(process.env.REHOLD_SEC || 3600) * 1000;
 const MAX_QTY = 7;
 const HOLD_TTL_MS = 15 * 60e3;
 const CHECKOUT_ACTIVE_MS = 2 * 60e3;
@@ -79,6 +85,10 @@ const MAX_UNSETTLED = 40;
 // The card a job targets, resolved to its config. Anything without a card (old saved jobs,
 // ad-hoc sessions) falls back to the default card, so existing holds behave unchanged.
 const cardOf = (x) => CARDS[(x && x.card) || DEFAULT_CARD];
+
+// What the site's timer has left on a held cart: 15 min from its last booking or from
+// the last successful read of its cart page, whichever is later.
+const holdLeft = (job) => HOLD_TTL_MS - (Date.now() - Math.max(job.heldAt || 0, job.client?.cartReadAt || 0));
 
 // ── State ──────────────────────────────────────────────
 // A job is one target (date + Colosseo time + ticket count). It hammers the slot until it
@@ -497,9 +507,11 @@ async function loadState() {
         // Unknown for carts saved by an older version: assume several, the cautious case.
         job.batches = h.batches || 2;
         if (paid) { await announcePurchase(job); continue; }
-        const late = Date.now() - h.heldAt >= HOLD_TTL_MS;
+        // Over 15 min since the last booking and the last saved read, yet the cart still
+        // holds it; the read just made restarted its timer.
+        const late = Date.now() - Math.max(h.heldAt, h.cartReadAt || 0) >= HOLD_TTL_MS;
         log(`  ✅ ${jobName(job)} still held, ${job.have}/${job.qty} ` +
-          `(${late ? 'past the bot\'s own 15 min, but the cart still holds it — re-holding now' : `${ttlStr(job)} left`})` +
+          `(${late ? 'over 15 min since its last read, but the cart still holds it — timer restarted by this read' : `${ttlStr(job)} left`})` +
           `${job.paying ? ' — payment started, re-holding paused' : ''}`);
         if (job.paying) watchPayment(job);
         continue;
@@ -1441,8 +1453,7 @@ function scheduleKeepAlive(job, ms) {
 
 async function keepAlive(job) {
   if (job.state !== 'held' || job.busy || job.paying || S.stopping) return;
-  const age = Date.now() - job.heldAt;
-  if (job.lastProxyAt && Date.now() - job.lastProxyAt < CHECKOUT_ACTIVE_MS && age < HOLD_TTL_MS - 90e3) {
+  if (job.lastProxyAt && Date.now() - job.lastProxyAt < CHECKOUT_ACTIVE_MS && holdLeft(job) > 90e3) {
     log(`⏸️ ${jobName(job)} is in checkout — re-hold postponed 30s`);
     scheduleKeepAlive(job, 30e3);
     return;
@@ -1487,7 +1498,7 @@ async function keepAlive(job) {
     if (!res.freed) {
       // Nothing was released: the old hold is intact. Trying the quick way again is far
       // safer than the fresh-session swap, which frees every seat and must win them back.
-      const left = HOLD_TTL_MS - (Date.now() - job.heldAt);
+      const left = holdLeft(job);
       const why = errText(res.error);
       // The site itself failing: keep the seats where they are and keep asking, up to the
       // last safe moment, instead of freeing them while the site cannot book them again.
@@ -1539,7 +1550,7 @@ function reholdTurn(job) {
 }
 // The hold closest to expiring goes next.
 function reholdDone() {
-  reholdGate.waiting.sort((a, b) => a.job.heldAt - b.job.heldAt);
+  reholdGate.waiting.sort((a, b) => holdLeft(a.job) - holdLeft(b.job));
   const next = reholdGate.waiting.shift();
   if (next) next.r(); else reholdGate.running--;
 }
@@ -1704,7 +1715,7 @@ async function swapToFreshSessions(job) {
   await job.topping;
   await job.chain;
   const usable = () => job.state === 'held' && !job.paying && !S.stopping;
-  const left = () => HOLD_TTL_MS - (Date.now() - job.heldAt);
+  const left = () => holdLeft(job);
   // The prepared team, fastest first. Only if it is missing or too small are sessions
   // opened now, and that is cut off 45s before the hold expires.
   const warm = job.team.filter((x) => x.qty === job.have);
@@ -1756,9 +1767,21 @@ async function checkHeldJobs() {
     if (job.busy) continue;
     const client = job.client;
     let r;
-    try { r = await client.http('GET', CHECKOUT_URL); } catch { continue; }
+    // A short limit keeps a round over all carts short even when the site is slow.
+    try { r = await client.http('GET', CHECKOUT_URL, { timeout: CHECK_TIMEOUT_MS }); } catch (e) {
+      cartTrouble(job, client, `the cart page could not be read (${errText(e)})`);
+      continue;
+    }
     noteCartRead(client, r);
-    if (!cartIsEmpty(r) || job.state !== 'held' || job.client !== client || job.busy) continue;
+    if (job.state !== 'held' || job.client !== client || job.busy) continue;
+    if (!cartIsEmpty(r)) {
+      const real = r.status === 200 && r.text.includes('/vouchers/pay');
+      const missing = real ? job.codes.filter((c) => !r.text.includes(c)) : [];
+      if (!real) cartTrouble(job, client, `the cart page answered HTTP ${r.status}`);
+      else if (missing.length) cartTrouble(job, client, `the cart page no longer lists ${missing.join(', ')}`);
+      else job.cartTrouble = 0;
+      continue;
+    }
     if (job.paying) {
       if (await paidBySite(client)) { await announcePurchase(job); continue; }
       await stopJob(job, {
@@ -1769,6 +1792,20 @@ async function checkHeldJobs() {
       lostHold(job, 'the site emptied the cart');
     }
   }
+}
+
+// The minute check could not confirm a held cart. While the site itself is failing that
+// is expected: the hold lasts 15 min from the last good read. Otherwise three checks in a
+// row (about 3 min, so one passing hiccup is not enough) bring in the re-hold at once,
+// which books the seats again.
+function cartTrouble(job, client, why) {
+  if (job.state !== 'held' || job.client !== client || job.busy || job.paying) return;
+  if (['down', 'slow'].includes(health.siteState())) return;
+  job.cartTrouble = (job.cartTrouble || 0) + 1;
+  if (job.cartTrouble < 3) return;
+  job.cartTrouble = 0;
+  log(`🛟 ${jobName(job)}: ${why}, 3 checks in a row — re-holding now (${ttlStr(job)} left on the site's timer)`);
+  scheduleKeepAlive(job, 1000);
 }
 
 // `keep` leaves the reservations alone (they belong to an order now).
@@ -1804,7 +1841,7 @@ function resumeReholds(job) {
 function announcePayStarted(job) {
   if (job.state !== 'held') return;
   saveState();
-  const left = fmtDur(Math.max(0, HOLD_TTL_MS - (Date.now() - job.heldAt)));
+  const left = fmtDur(Math.max(0, holdLeft(job)));
   log(`💳 Payment started for ${jobName(job)} — re-holding paused`);
   tgNotify(
     `💳 <b>Payment started</b> — ${jobName(job)}\nRe-holding is paused so the cart is not touched.\n` +
@@ -1854,7 +1891,7 @@ function fmtDur(ms) {
 }
 
 function ttlStr(job) {
-  return fmtDur(Math.max(0, HOLD_TTL_MS - (Date.now() - job.heldAt)));
+  return fmtDur(Math.max(0, holdLeft(job)));
 }
 
 function huntText(job) {
@@ -1882,7 +1919,7 @@ function heldText(job, note) {
     `📅 ${job.date}\n🏛️ ${job.clSlot.time}\n` +
     `🎟️ Captured: ${job.have}/${job.qty} in one cart\n${stacking}${cart}` +
     `🔑 ${job.codes.join(', ')}\n` +
-    `⏱ Pay soon: every ${Math.round(KEEPALIVE_MS / 60e3)} min the bot has to free and re-catch the seats` +
+    `⏱ Kept alive by the bot reading the cart every minute · safety re-hold every ${Math.round(KEEPALIVE_MS / 60e3)} min` +
     `${note ? `\n${note}` : ''}`;
 }
 
@@ -1990,9 +2027,32 @@ async function maintain() {
         if (day.cm.length) job.cmSlots = day.cm;
       }
     }
-    await checkHeldJobs();
   } finally {
     maintaining = false;
+  }
+}
+
+// Held carts are kept alive by reading them, so the reads run in their own loop: nothing
+// else (slot checks, a slow calendar) can hold them up.
+let readingCarts = false;
+function keepCartsAlive() {
+  if (readingCarts || S.stopping) return;
+  readingCarts = true;
+  checkHeldJobs().catch((e) => log(`⚠️ Cart check: ${errText(e)}`)).finally(() => { readingCarts = false; });
+}
+
+// Independent of the reads: a held cart that has gone too long without a successful read
+// (or booking) gets a re-hold at once. With the site up that is a rescue; while it is
+// failing, the re-hold itself frees nothing until the last moment (see keepAlive).
+function watchHolds() {
+  const failing = ['down', 'slow'].includes(health.siteState());
+  for (const job of heldJobs()) {
+    if (job.busy || job.paying || !job.client) continue;
+    const left = holdLeft(job);
+    if (left > (failing ? 3 : 5) * 60e3) continue;
+    if (job.dueAt && job.dueAt - Date.now() < 10e3) continue; // a re-hold is already coming
+    log(`🛟 ${jobName(job)}: no successful cart read for ${fmtDur(HOLD_TTL_MS - left)} — re-holding now`);
+    scheduleKeepAlive(job, 1000);
   }
 }
 
@@ -2314,8 +2374,8 @@ function checkoutTiming(job) {
   if (job.paying) return '⏸ Payment started — re-holding is paused';
   const toRehold = Math.max(0, job.heldAt + KEEPALIVE_MS - Date.now());
   return toRehold < 4 * 60e3
-    ? `⚠️ Next re-hold in ${fmtDur(toRehold)}. Better wait for it, then pay with a fresh ${Math.round(KEEPALIVE_MS / 60e3)} min.`
-    : `⏱ ${fmtDur(toRehold)} before the next re-hold — enough to pay now.`;
+    ? `⚠️ The hourly safety re-hold is in ${fmtDur(toRehold)}. Better wait for it, then pay.`
+    : `⏱ ${fmtDur(toRehold)} before the next safety re-hold — plenty of time to pay now.`;
 }
 
 // ── CLI Menu ───────────────────────────────────────────
@@ -2909,7 +2969,8 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
   log('Starting Omnia Sniper...');
   if (PROXY) log(`Proxy: ${PROXY.split('@')[1] || PROXY} (new IP per session)`);
   else log('No proxy — direct mode');
-  log(`Up to ${WORKERS} requests in flight, shared by all hunts${GAP_MS ? `, ${GAP_MS}ms gap` : ''}; re-hold every ${Math.round(KEEPALIVE_MS / 1000)}s`);
+  log(`Up to ${WORKERS} requests in flight, shared by all hunts${GAP_MS ? `, ${GAP_MS}ms gap` : ''}; ` +
+    `held carts kept alive by reading them every minute, safety re-hold every ${Math.round(KEEPALIVE_MS / 60e3)} min`);
 
   startCheckoutProxy();
   startAdmin();
@@ -2929,6 +2990,8 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
   S.restored = true;
   setInterval(statusTicker, 2000);
   setInterval(tgReport, 15 * 60e3);
+  setInterval(keepCartsAlive, 60e3);
+  setInterval(watchHolds, 10e3);
   setInterval(() => {
     const wasOpen = health.H.open;
     if (health.tick() === 'closed') log(`🌐 Site back to normal after ${fmtSpan(wasOpen.end - wasOpen.start)} (${wasOpen.worst})`);
