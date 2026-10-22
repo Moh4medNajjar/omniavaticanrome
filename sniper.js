@@ -1152,12 +1152,17 @@ async function onCaught(job) {
   if (reason === 'swap') {
     const lost = job.swapHave - job.have;
     log(`♻️ Re-held ${job.have} of ${jobName(job)} by hand-over: seats back ${job.caughtReplyAt - job.swapAt}ms after the release was sent`);
-    editJobMsgs(job, heldText(job, lost > 0 ? `⚠️ ${lost} seat(s) taken during the re-hold — stacking to get them back` : '♻️ Re-held, timer reset'), heldKb(job));
+    const note = lost > 0 ? `⚠️ ${lost} seat(s) taken during the re-hold — stacking to get them back` : job.splitNote || '♻️ Re-held, timer reset';
+    job.splitNote = null;
+    // A part split off a cart has no message yet.
+    if (job.msgs.length) editJobMsgs(job, heldText(job, note), heldKb(job));
+    else await postHeldMsgs(job, job.splitChat && lost <= 0 ? '✂️ Split off for checkout' : note);
     if (lost > 0) {
       log(`⚠️ ${jobName(job)}: ${lost} seat(s) taken during the re-hold, kept ${job.have}`);
       tgNotify(`⚠️ <b>${jobName(job)}</b>: someone took ${lost} seat(s) during the re-hold.\nKept ${job.have}, stacking to get the rest back.`);
       scheduleCatchup(job, job.swapAt);
     }
+    sendSplitCheckout(job);
     return;
   }
   editJobMsgs(job, `✅ Caught ${job.have} of ${jobName(job)} after ${job.attempts.toLocaleString('en')} tries — details below 👇`);
@@ -1169,6 +1174,7 @@ async function onCaught(job) {
     if (r?.result?.message_id) job.msgs.push({ chatId: chat, msgId: r.result.message_id });
   }
   saveState();
+  sendSplitCheckout(job);
 }
 
 // ── Stacking ───────────────────────────────────────────
@@ -1431,6 +1437,7 @@ async function topUp(job) {
         tgNotify(done
           ? `✅ <b>All ${tickets(job.qty)} secured</b> — ${job.date} ${job.clSlot.time}\nPay now with 🛒 on the cart message.`
           : `🟡 <b>+${got} → ${job.have}/${job.qty} held</b> — ${job.date} ${job.clSlot.time}\nStill stacking the other ${job.qty - job.have}.`);
+        if (done) sendSplitCheckout(job);
       } else if (GAP_MS) {
         await sleep(GAP_MS);
       }
@@ -1751,6 +1758,106 @@ async function swapToFreshSessions(job) {
   await freeing;
   if (rushing(job)) job.rushUntil = Date.now() + RUSH_MS;
   old.client.close();
+}
+
+// ── Splitting a cart ───────────────────────────────────
+// A cart is one booking of all its people per area, and the site cannot shrink it. To pay
+// for part of it, the cart is freed and booked again at once by two sets of prepared
+// sessions, one with the part to pay and one with the rest: the same hand-over as a
+// re-hold, so the seats are free for about a second. The part to pay becomes its own job
+// with its own checkout link (sent to the chat that asked); the rest stays in this job.
+// Everything that can fail is done before the release; until then the cart is untouched.
+const SPLIT_SHOOTERS = 3;
+
+function splitBlocker(job, n) {
+  if (job.state !== 'held') return 'the cart is not held right now';
+  if (job.paying) return 'a payment has started on this cart';
+  if (job.busy) return 'a re-hold is running on this cart';
+  if (job.have < job.qty) return 'the cart is still being filled';
+  if (job.lastProxyAt && Date.now() - job.lastProxyAt < CHECKOUT_ACTIVE_MS) return 'the cart is open at checkout';
+  if (!(n >= 1 && n < job.have)) return `pick between 1 and ${job.have - 1}`;
+  return '';
+}
+
+async function splitJob(job, n, chatId) {
+  const no = splitBlocker(job, n);
+  if (no) return { error: no };
+  job.busy = true;
+  job.splitting = true;
+  let gated = false;
+  let released = false;
+  const opened = [];
+  try {
+    await job.topping;
+    await job.chain;
+    await reholdTurn(job);
+    gated = true;
+    const late = S.stopping ? 'the bot is shutting down' : splitBlocker({ ...job, busy: false }, n);
+    if (late) return { error: late };
+    const rest = job.have - n;
+    const open = (qty) => newSession(qty, { direct: REHOLD_DIRECT, card: cardOf(job), owner: job.id })
+      .then((s) => { opened.push(s); return s; })
+      .catch((e) => { noteError(e); return null; });
+    const team = (qty) => Promise.all(Array.from({ length: SPLIT_SHOOTERS }, () => open(qty))).then((xs) => xs.filter(Boolean));
+    const [forPay, forRest] = await Promise.all([team(n), team(rest)]);
+    const again = S.stopping ? 'the bot is shutting down' : splitBlocker({ ...job, busy: false }, n);
+    if (again || forPay.length < 2 || forRest.length < 2) {
+      return { error: again || 'could not open enough sessions on the site' };
+    }
+
+    const part = makeJob({ date: job.date, clSlot: job.clSlot, cmSlots: job.cmSlots, qty: n, card: job.card });
+    part.id = S.nextId++;
+    part.splitChat = chatId;
+    S.jobs.push(part);
+    dropTeam(job);
+    clearTimeout(job.timer);
+    const old = { client: job.client, csrf: job.csrf, card: cardOf(job) };
+    const oldCodes = job.codes;
+    const now = Date.now();
+    for (const [j, q] of [[job, rest], [part, n]]) {
+      Object.assign(j, {
+        client: null, codes: [], have: q, qty: q, huntReason: 'swap',
+        swapAt: now, swapFulls: 0, swapHave: q, rushUntil: now + 30e3,
+      });
+    }
+    job.splitNote = `✂️ ${tickets(n)} moved to their own cart for checkout`;
+    opened.length = 0; // from here the sessions belong to the hunts
+    log(`✂️ Splitting ${job.date} ${job.clSlot.time}: ${n + rest} → ${n} to pay (job ${part.id}) + ${rest} kept (job ${job.id})`);
+    released = true;
+    const freeing = releaseFast(old, oldCodes);
+    hunt(job, forRest, freeing);
+    hunt(part, forPay, freeing);
+    await freeing;
+    for (const j of [job, part]) if (rushing(j)) j.rushUntil = Date.now() + RUSH_MS;
+    old.client.close();
+    return { part };
+  } catch (e) {
+    log(`⚠️ split of ${jobName(job)}: ${errText(e)}${released ? ' (after the release: the hunts carry on)' : ' — nothing was released'}`);
+    return { error: errText(e), released };
+  } finally {
+    for (const s of opened) s.client.close();
+    if (gated) reholdDone();
+    job.busy = false;
+    job.splitting = false;
+  }
+}
+
+// The split-off part gets its own cart message, and its checkout link goes to the chat
+// that asked for it as soon as all its tickets are held.
+async function postHeldMsgs(job, note) {
+  job.msgs = [];
+  for (const chat of S.chats) {
+    const r = await tgSure('sendMessage', { chat_id: chat, parse_mode: 'HTML', text: heldText(job, note), reply_markup: heldKb(job) });
+    if (r?.result?.message_id) job.msgs.push({ chatId: chat, msgId: r.result.message_id });
+  }
+  saveState();
+}
+
+function sendSplitCheckout(job) {
+  if (!job.splitChat || job.state !== 'held' || job.have < job.qty) return;
+  const chat = job.splitChat;
+  job.splitChat = null;
+  jobAction('co', job, chat, 0, true).catch((e) => log(`⚠️ split checkout message: ${errText(e)}`));
 }
 
 function lostHold(job, why) {
@@ -2276,7 +2383,7 @@ function startAdmin() {
       if (u.pathname === '/jobs') {
         return send(200, liveJobs().map((j) => ({
           id: j.id, date: j.date, time: j.clSlot.time, qty: j.qty, have: j.have, state: j.state, tries: j.attempts,
-          heldAt: j.heldAt || null, cartReadAt: j.client?.cartReadAt || null,
+          heldAt: j.heldAt || null, cartReadAt: j.client?.cartReadAt || null, codes: j.codes, token: j.token,
         })));
       }
       if (u.pathname === '/site') {
@@ -2309,6 +2416,12 @@ function startAdmin() {
         if (!job) return send(404, { error: 'no such job' });
         await stopJob(job);
         return send(200, { stopped: job.id });
+      }
+      if (u.pathname === '/split') {
+        const job = S.jobs.find((j) => j.id === Number(q('id')) && j.state !== 'done');
+        if (!job) return send(404, { error: 'no such job' });
+        const r = await splitJob(job, Number(q('n')), null);
+        return send(r.error ? 409 : 200, r.error ? r : { part: r.part.id, kept: job.id });
       }
       send(404, { error: 'not found' });
     } catch (e) {
@@ -2764,6 +2877,67 @@ async function showDay(chatId, date) {
   if (S.menuSeq[chatId] === view) await render();
 }
 
+// How many of a cart's tickets to pay now. All of them is the plain checkout; fewer
+// splits the cart first (see splitJob), after a confirmation.
+function coPickerView(job) {
+  const n = job.have;
+  const part = Array.from({ length: n - 1 }, (_, i) => i + 1)
+    .map((k) => ({ text: `${k}`, callback_data: `cosp_${job.id}_${k}` }));
+  const rows = [[{ text: `🛒 All ${n}`, callback_data: `coall_${job.id}` }]];
+  for (let i = 0; i < part.length; i += 3) rows.push(part.slice(i, i + 3));
+  return {
+    text: `🛒 <b>Checkout</b> — ${job.date} ${job.clSlot.time} · ${tickets(n)}\nHow many tickets do you want to pay now?`,
+    kb: { inline_keyboard: rows },
+  };
+}
+
+async function showCoPicker(chatId, job) {
+  const v = coPickerView(job);
+  await tgSend('sendMessage', { chat_id: chatId, parse_mode: 'HTML', reply_markup: v.kb, text: v.text }, { ui: true });
+}
+
+async function coPickAction(act, id, n, chatId, msgId) {
+  const edit = (text, kb) => tgSend('editMessageText', {
+    chat_id: chatId, message_id: msgId, parse_mode: 'HTML', text, reply_markup: kb || { inline_keyboard: [] },
+  }, { ui: true }).catch(() => {});
+  const job = S.jobs.find((j) => j.id === id && j.state !== 'done');
+  if (job?.splitting) return; // a second tap while the split runs
+  if (!job || job.state !== 'held') { await edit('⚪ This cart is not held right now.'); return; }
+  if (act === 'all') {
+    await edit(`🛒 Paying all ${tickets(job.have)} — ${job.date} ${job.clSlot.time}`);
+    await jobAction('co', job, chatId, msgId, true);
+    return;
+  }
+  if (act === 'sp' && n === 0) { // 🔙 Back from the confirmation
+    const v = coPickerView(job);
+    await edit(v.text, v.kb);
+    return;
+  }
+  const no = splitBlocker(job, n);
+  if (no) { await edit(`⚠️ Can't split ${job.date} ${job.clSlot.time} now: ${esc(no)}.\nNothing was changed.`); return; }
+  const rest = job.have - n;
+  if (act === 'sp') {
+    await edit(
+      `✂️ <b>Split ${job.have} → ${n} to pay + ${rest} kept?</b>\n📅 ${job.date} · 🏛️ ${job.clSlot.time}\n\n` +
+      'The site cannot shrink a cart, so the bot frees it and books it again at once as two carts, ' +
+      'exactly like an hourly re-hold (the seats are free for about a second).\n' +
+      `• ${tickets(n)} → a new cart; its checkout link comes here\n• ${tickets(rest)} → stay held in this job`,
+      { inline_keyboard: [[{ text: '✅ Yes, split', callback_data: `cospok_${job.id}_${n}` }, { text: '🔙 Back', callback_data: `cosp_${job.id}_0` }]] },
+    );
+    return;
+  }
+  // act === 'spok'
+  await edit(`✂️ Splitting ${job.date} ${job.clSlot.time}: ${n} to pay + ${rest} kept…`);
+  const r = await splitJob(job, n, chatId);
+  if (r.error) {
+    await edit(r.released
+      ? `⚠️ The split hit a problem after the cart was freed (${esc(r.error)}). The bot is re-catching the seats; watch the job messages.`
+      : `⚠️ Could not split ${job.date} ${job.clSlot.time}: ${esc(r.error)}.\nNothing was released — the ${tickets(job.have)} are still held.`);
+    return;
+  }
+  await edit(`✂️ <b>Split started</b> — ${job.date} ${job.clSlot.time}\n${tickets(n)} to pay + ${tickets(rest)} kept.\nThe checkout link for the ${n} comes here as soon as they are held.`);
+}
+
 // Buttons on job messages and in the jobs list.
 async function jobAction(act, job, chatId, msgId, fromMenu) {
   const ownMsg = job.msgs.some((x) => x.chatId === chatId && x.msgId === msgId);
@@ -2935,6 +3109,14 @@ async function handleCallback(q) {
   await tgSend('answerCallbackQuery', { callback_query_id: q.id }, { ui: true }).catch(() => {});
   const msgId = q.message.message_id;
   const fromMenu = msgId === S.menuMsgs[chatId];
+
+  // 🛒 on a full cart of 2+ tickets first asks how many of them to pay now.
+  let cp;
+  if ((cp = d.match(/^co_(\d+)$/))) {
+    const job = S.jobs.find((j) => j.id === Number(cp[1]) && j.state === 'held');
+    if (job && job.have >= 2 && job.have >= job.qty && !job.paying) return showCoPicker(chatId, job);
+  }
+  if ((cp = d.match(/^co(all|sp|spok)_(\d+)(?:_(\d))?$/))) return coPickAction(cp[1], Number(cp[2]), Number(cp[3] || 0), chatId, msgId);
 
   const jb = d.match(/^(co|paid|paidok|rel|relok|keep|stop|resume|fin)_(\d+)$/);
   if (jb) {
