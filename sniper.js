@@ -2826,10 +2826,14 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
 }
 
 // ── Checkout-only groups ───────────────────────────────
-// The owner types /checkout_group in a group to make it one. There, /tomorrow and
-// /after_tomorrow list the held carts of that day, and a tap gives the checkout link.
-// Nothing else works: no hunting, no release, no job messages or alerts.
-const CO_DAYS = [{ off: 1, label: 'Tomorrow', cmd: 'tomorrow' }, { off: 2, label: 'After tomorrow', cmd: 'after_tomorrow' }];
+// The owner types /checkout_group in a group to make it one. There, /today, /tomorrow and
+// /after_tomorrow list the held carts of that day (Rome time), and a tap gives the
+// checkout link. Nothing else works: no hunting, no release, no job messages or alerts.
+const CO_DAYS = [
+  { off: 0, label: 'Today', cmd: 'today' },
+  { off: 1, label: 'Tomorrow', cmd: 'tomorrow' },
+  { off: 2, label: 'After tomorrow', cmd: 'after_tomorrow' },
+];
 const CO_COMMANDS = CO_DAYS.map((x) => ({ command: x.cmd, description: `Held tickets ${x.label.toLowerCase()}` }));
 
 // The date `off` days after today in Rome, as YYYY-MM-DD.
@@ -2881,7 +2885,7 @@ async function makeCoChat(chatId) {
   await setCoCommands(chatId);
   await tgSend('sendMessage', {
     chat_id: chatId, parse_mode: 'HTML', reply_markup: coMenuKb(),
-    text: '🛒 <b>Checkout group</b>\nThis group shows only the held tickets of tomorrow and the day after, with their checkout links.\n/tomorrow · /after_tomorrow',
+    text: '🛒 <b>Checkout group</b>\nThis group shows only the held tickets of today, tomorrow and the day after (Rome time), with their checkout links.\n/today · /tomorrow · /after_tomorrow',
   }, { ui: true });
 }
 
@@ -3015,7 +3019,17 @@ async function handleCommand(msg) {
     return;
   }
   if (S.coChats.has(chatId)) return handleCoCommand(chatId, cmd);
-  if (!authorized(chatId, msg.from?.id)) return;
+  if (!authorized(chatId, msg.from?.id)) {
+    // Once a minute per chat, so a busy group can't flood the log.
+    S.ignoredAt = S.ignoredAt || {};
+    if (Date.now() - (S.ignoredAt[chatId] || 0) > 60e3) {
+      S.ignoredAt[chatId] = Date.now();
+      const who = msg.sender_chat ? `posting as "${msg.sender_chat.title || msg.sender_chat.id}" (anonymous)`
+        : msg.from?.id === S.owner ? 'the owner' : `user ${msg.from?.id}`;
+      log(`ℹ️ Ignored "${cmd.slice(0, 30)}" in chat ${chatId} (${msg.chat.type}${msg.chat.title ? ` "${msg.chat.title}"` : ''}) from ${who}`);
+    }
+    return;
+  }
   S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
   if (cmd === '/start' || cmd === '/menu') {
     S.menuMsgs[chatId] = null;
@@ -3039,7 +3053,7 @@ async function handleCommand(msg) {
 async function tgPollLoop() {
   for (;;) {
     try {
-      const j = await tgSend('getUpdates', { timeout: 25, offset: S.offset, allowed_updates: ['callback_query', 'message'] });
+      const j = await tgSend('getUpdates', { timeout: 25, offset: S.offset, allowed_updates: ['callback_query', 'message', 'my_chat_member'] });
       if (!j.ok) {
         log(`TG poll error: ${j.description || 'no response'}`);
         await sleep(5000);
@@ -3050,6 +3064,8 @@ async function tgPollLoop() {
         S.offset = u.update_id + 1;
         if (u.callback_query) handleCallback(u.callback_query).catch((e) => log(`TG error: ${errText(e)}`));
         if (u.message?.text) handleCommand(u.message).catch((e) => log(`TG error: ${errText(e)}`));
+        const mc = u.my_chat_member;
+        if (mc) log(`🤖 Bot is now "${mc.new_chat_member?.status}" in chat ${mc.chat?.id} (${mc.chat?.type}${mc.chat?.title ? ` "${mc.chat.title}"` : ''})`);
       }
     } catch {
       await sleep(5000);
