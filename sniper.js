@@ -102,6 +102,9 @@ const S = {
   jobs: [],
   nextId: 1,
   chats: new Set(),
+  // Checkout-only groups (/checkout_group): they see the held carts of the next two days and
+  // their checkout links, nothing else, and get no notifications.
+  coChats: new Set(),
   owner: null,
   offset: 0,
   menuMsgs: {},
@@ -439,6 +442,7 @@ function saveState() {
   const data = {
     nextId: S.nextId,
     chats: [...S.chats],
+    coChats: [...S.coChats],
     jobs: S.jobs.filter((j) => j.state !== 'done').map((j) => ({
       id: j.id, token: j.token, date: j.date, clSlot: j.clSlot, cmSlots: j.cmSlots, qty: j.qty, card: j.card,
       startedAt: j.startedAt, attempts: j.attempts, msgs: j.msgs,
@@ -462,7 +466,8 @@ async function loadState() {
     return;
   }
   S.nextId = data.nextId || 1;
-  for (const c of data.chats || []) S.chats.add(c);
+  for (const c of data.coChats || []) S.coChats.add(c);
+  for (const c of data.chats || []) if (!S.coChats.has(c)) S.chats.add(c);
   if (!data.jobs?.length) return;
 
   log(`Restoring ${data.jobs.length} job(s)...`);
@@ -2699,6 +2704,8 @@ async function tgEdit(chatId, text, kb) {
 
 // A chat is trusted once the owner (TELEGRAM_CHAT_ID) has used the bot in it.
 function authorized(chatId, fromId) {
+  // A checkout-only group never gets the full menu, not even when the owner writes in it.
+  if (S.coChats.has(chatId)) return false;
   if (S.chats.has(chatId)) return true;
   if (S.owner && fromId === S.owner) {
     S.chats.add(chatId);
@@ -2818,10 +2825,102 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
   if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
 }
 
+// ── Checkout-only groups ───────────────────────────────
+// The owner types /checkout_group in a group to make it one. There, /tomorrow and
+// /after_tomorrow list the held carts of that day, and a tap gives the checkout link.
+// Nothing else works: no hunting, no release, no job messages or alerts.
+const CO_DAYS = [{ off: 1, label: 'Tomorrow', cmd: 'tomorrow' }, { off: 2, label: 'After tomorrow', cmd: 'after_tomorrow' }];
+const CO_COMMANDS = CO_DAYS.map((x) => ({ command: x.cmd, description: `Held tickets ${x.label.toLowerCase()}` }));
+
+// The date `off` days after today in Rome, as YYYY-MM-DD.
+function romeDay(off) {
+  const d = new Date(`${romeNow().slice(0, 10)}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + off);
+  return d.toISOString().slice(0, 10);
+}
+
+const cardShort = (j) => ((j.card || DEFAULT_CARD) === 'arena' ? 'Arena' : 'Colosseo');
+const coJobs = (date) => heldJobs().filter((j) => j.date === date && !isPast(j.date, j.clSlot.time))
+  .sort((a, b) => a.clSlot.time.localeCompare(b.clSlot.time));
+
+function coDayText(off) {
+  const { label } = CO_DAYS.find((x) => x.off === off);
+  const date = romeDay(off);
+  const jobs = coJobs(date);
+  const n = jobs.reduce((s, j) => s + j.have, 0);
+  const head = `🛒 <b>${label} · ${date}</b>`;
+  return jobs.length
+    ? `${head}\n${jobs.length} slot${jobs.length === 1 ? '' : 's'} · ${tickets(n)} held\nTap a slot to get its checkout link.`
+    : `${head}\nNo held tickets for this day.`;
+}
+
+function coDayKb(off) {
+  const rows = coJobs(romeDay(off)).map((j) => [{
+    text: `🛒 ${j.clSlot.time} · ${cardShort(j)} · 🎟 ${tickets(j.have)}`, callback_data: `cco_${j.id}`,
+  }]);
+  rows.push([
+    ...CO_DAYS.filter((x) => x.off !== off).map((x) => ({ text: `📅 ${x.label}`, callback_data: `cod_${x.off}` })),
+    { text: '🔄 Refresh', callback_data: `cod_${off}` },
+  ]);
+  return { inline_keyboard: rows };
+}
+
+const coMenuKb = () => ({ inline_keyboard: [CO_DAYS.map((x) => ({ text: `📅 ${x.label}`, callback_data: `cod_${x.off}` }))] });
+
+async function setCoCommands(chatId) {
+  await tgSend('setMyCommands', { commands: CO_COMMANDS, scope: { type: 'chat', chat_id: chatId } })
+    .catch((e) => log(`⚠️ Commands for checkout group ${chatId}: ${errText(e)}`));
+}
+
+async function makeCoChat(chatId) {
+  S.chats.delete(chatId);
+  S.coChats.add(chatId);
+  delete S.menuMsgs[chatId];
+  saveState();
+  log(`🛒 Chat ${chatId} is now checkout-only`);
+  await setCoCommands(chatId);
+  await tgSend('sendMessage', {
+    chat_id: chatId, parse_mode: 'HTML', reply_markup: coMenuKb(),
+    text: '🛒 <b>Checkout group</b>\nThis group shows only the held tickets of tomorrow and the day after, with their checkout links.\n/tomorrow · /after_tomorrow',
+  }, { ui: true });
+}
+
+async function handleCoCommand(chatId, cmd) {
+  const day = CO_DAYS.find((x) => `/${x.cmd}` === cmd);
+  if (day) {
+    S.menuMsgs[chatId] = null;
+    await tgEdit(chatId, coDayText(day.off), coDayKb(day.off));
+  } else if (cmd === '/start' || cmd === '/menu') {
+    S.menuMsgs[chatId] = null;
+    await tgEdit(chatId, '🛒 <b>Checkout group</b>\nPick a day.', coMenuKb());
+  }
+}
+
+async function handleCoCallback(q, chatId) {
+  await tgSend('answerCallbackQuery', { callback_query_id: q.id }, { ui: true }).catch(() => {});
+  const d = q.data || '';
+  let m;
+  if ((m = d.match(/^cod_(\d)$/)) && CO_DAYS.some((x) => x.off === Number(m[1]))) {
+    // Edit the message that was tapped, so each list keeps working on its own.
+    S.menuMsgs[chatId] = q.message.message_id;
+    await tgEdit(chatId, coDayText(Number(m[1])), coDayKb(Number(m[1])));
+  } else if ((m = d.match(/^cco_(\d+)$/))) {
+    const job = S.jobs.find((j) => j.id === Number(m[1]));
+    const days = CO_DAYS.map((x) => romeDay(x.off));
+    // Only a cart of the next two days, and only its checkout link.
+    if (!job || job.state === 'done' || !days.includes(job.date) || isPast(job.date, job.clSlot.time)) {
+      await tgSend('sendMessage', { chat_id: chatId, text: '⚪ This cart is no longer available.' }, { ui: true });
+      return;
+    }
+    await jobAction('co', job, chatId, q.message.message_id, true);
+  }
+}
+
 async function handleCallback(q) {
   const d = q.data || '';
   const chatId = q.message?.chat?.id;
   if (!chatId) return;
+  if (S.coChats.has(chatId)) return handleCoCallback(q, chatId);
   // Every tap opens a new screen; work that finishes later (seat counts) checks this
   // before it edits the menu, so it never paints over the screen the user is on.
   S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
@@ -2908,9 +3007,16 @@ async function handleCallback(q) {
 
 async function handleCommand(msg) {
   const chatId = msg.chat?.id;
-  if (!chatId || !authorized(chatId, msg.from?.id)) return;
-  S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
+  if (!chatId) return;
   const cmd = (msg.text || '').split('@')[0].split(' ')[0].toLowerCase();
+  // Only the owner can turn a group into a checkout-only one, and never their own chat.
+  if (cmd === '/checkout_group' && S.owner && msg.from?.id === S.owner && chatId !== S.owner) {
+    if (!S.coChats.has(chatId)) await makeCoChat(chatId);
+    return;
+  }
+  if (S.coChats.has(chatId)) return handleCoCommand(chatId, cmd);
+  if (!authorized(chatId, msg.from?.id)) return;
+  S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
   if (cmd === '/start' || cmd === '/menu') {
     S.menuMsgs[chatId] = null;
     await tgEdit(chatId, mainMenuText(), mainMenuKb());
@@ -3022,6 +3128,7 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
       { command: 'usage', description: 'Proxy consumption' },
       { command: 'refresh', description: 'Refresh calendar' },
     ] });
+    for (const c of S.coChats) await setCoCommands(c);
     tgPollLoop();
     await tgEdit(S.owner, `${mainMenuText()}\nBot started`, mainMenuKb());
   }
