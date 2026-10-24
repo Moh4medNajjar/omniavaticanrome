@@ -221,6 +221,11 @@ const newToken = () => crypto.randomBytes(9).toString('base64url');
 const CHECKOUT_URL = `${BASE}/${LOC}/vouchers/checkout`;
 const THANKYOU_URL = `${BASE}/${LOC}/vouchers/thankyoupage`;
 const PAY_POLL_MS = 5000;
+// After the site closes a cart whose payment started, the thank-you page is still watched
+// this long before the bot gives up on seeing it. Closing the cart and showing the
+// confirmation are separate steps on the site: on 2026-10-24 one check, made the minute
+// the cart closed, missed a payment that went through.
+const PAY_CONFIRM_MS = Number(process.env.PAY_CONFIRM_SEC || 600) * 1000;
 
 function errText(e) {
   const parts = [];
@@ -1876,7 +1881,8 @@ function lostHold(job, why) {
 // Only a 302 (empty cart) proves a hold is gone; network errors are not evidence.
 async function checkHeldJobs() {
   for (const job of heldJobs()) {
-    if (job.busy) continue;
+    // A cart closed during its payment is left to watchPayment.
+    if (job.busy || job.payClosedAt) continue;
     const client = job.client;
     let r;
     // A short limit keeps a round over all carts short even when the site is slow.
@@ -1896,10 +1902,9 @@ async function checkHeldJobs() {
     }
     if (job.paying) {
       if (await paidBySite(client)) { await announcePurchase(job); continue; }
-      await stopJob(job, {
-        keep: true,
-        head: '🧾 <b>Cart closed after payment started</b> — job finished\nIf the payment did not go through, start a new hunt.',
-      });
+      // The confirmation can show up after the cart closes: watchPayment keeps looking.
+      job.payClosedAt = Date.now();
+      log(`🧾 Cart closed during the payment of ${jobName(job)} — waiting up to ${fmtDur(PAY_CONFIRM_MS)} for the site's confirmation`);
     } else {
       lostHold(job, 'the site emptied the cart');
     }
@@ -1923,6 +1928,11 @@ function cartTrouble(job, client, why) {
 // `keep` leaves the reservations alone (they belong to an order now).
 async function stopJob(job, { keep = false, head } = {}) {
   if (job.state === 'done') return;
+  // A cart closed during its payment has become an order: never send a release for it.
+  if (job.payClosedAt && !keep) {
+    keep = true;
+    head = head || '🧾 <b>Cart closed after payment</b> — job finished, check the voucher email';
+  }
   const wasHeld = job.state === 'held';
   job.state = 'done';
   job.gen++;
@@ -1943,7 +1953,7 @@ async function stopJob(job, { keep = false, head } = {}) {
 // Once the pay form has been accepted the cart must not be touched, so re-holding stays
 // off until the user says how it went. (job.paying is set when the form is submitted.)
 function resumeReholds(job) {
-  if (job.state !== 'held' || !job.paying) return;
+  if (job.state !== 'held' || !job.paying || job.payClosedAt) return;
   job.paying = 0;
   scheduleKeepAlive(job, planRehold(job));
   saveState();
@@ -1967,10 +1977,21 @@ function announcePayStarted(job) {
 // thank-you page belongs to the session and the bot holds its cookies. Measured on an
 // unpaid order: the page redirects to the checkout and leaves the cart alone.
 async function paidBySite(client) {
+  return (await thankYouPage(client)).paid;
+}
+
+// The thank-you page as the cart's session sees it, with a short note on the reply for
+// the log.
+async function thankYouPage(client) {
   try {
     const r = await client.http('GET', THANKYOU_URL);
-    return r.status === 200 && /data-action=["']thankyoupage["']/.test(r.text);
-  } catch { return false; }
+    const paid = r.status === 200 && /data-action=["']thankyoupage["']/.test(r.text);
+    if (paid) return { paid, note: 'confirmation shown' };
+    if (r.status !== 200) return { paid, note: `HTTP ${r.status}${r.location ? ` → ${r.location.replace(BASE, '')}` : ''}` };
+    return { paid, note: /Unauthorized Request Blocked/.test(r.text) ? 'blocked by the site firewall' : 'HTTP 200 without the confirmation' };
+  } catch (e) {
+    return { paid: false, note: `request failed (${errText(e)})` };
+  }
 }
 
 async function announcePurchase(job) {
@@ -1982,10 +2003,20 @@ async function announcePurchase(job) {
 
 async function watchPayment(job) {
   const since = job.paying;
+  let lastNote = '';
   while (job.state === 'held' && job.paying === since && !S.stopping) {
     await sleep(PAY_POLL_MS);
     if (job.state !== 'held' || job.paying !== since || job.busy) continue;
-    if (await paidBySite(job.client)) return announcePurchase(job);
+    const ty = await thankYouPage(job.client);
+    if (ty.paid) return announcePurchase(job);
+    if (ty.note !== lastNote) log(`   ${jobName(job)}: thank-you page — ${ty.note}`);
+    lastNote = ty.note;
+    if (job.payClosedAt && Date.now() - job.payClosedAt >= PAY_CONFIRM_MS && job.state === 'held') {
+      tgNotify(`🧾 <b>Cart closed after payment</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\n` +
+        'The site turned the cart into an order, but never showed the bot its confirmation page. ' +
+        'Check the voucher email to be sure the payment went through.');
+      return stopJob(job, { keep: true, head: '🧾 <b>Cart closed after payment</b> — job finished, check the voucher email' });
+    }
   }
 }
 
@@ -2986,7 +3017,9 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
     else await stopJob(job, { keep: true, head: '💳 <b>Paid</b> — re-holding stopped' });
     dropButtons();
   } else if (act === 'resume') {
-    if (job.state === 'held' && job.paying) {
+    if (job.state === 'held' && job.payClosedAt) {
+      tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: `🧾 The cart already closed — the site turned it into an order. Nothing to resume — ${jobName(job)}` }, { ui: true }).catch(() => {});
+    } else if (job.state === 'held' && job.paying) {
       resumeReholds(job);
       log(`▶️ Re-holding resumed for ${jobName(job)}`);
       tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: `▶️ Re-holding resumed — ${jobName(job)}` }, { ui: true }).catch(() => {});
