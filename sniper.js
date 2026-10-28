@@ -3110,20 +3110,29 @@ async function handleCoCommand(chatId, cmd) {
 async function handleCoCallback(q, chatId) {
   await tgSend('answerCallbackQuery', { callback_query_id: q.id }, { ui: true }).catch(() => {});
   const d = q.data || '';
+  const msgId = q.message.message_id;
+  // Only a cart of the listed days: its checkout link, or a split to pay part of it.
+  const coJob = (id) => {
+    const job = S.jobs.find((j) => j.id === id);
+    const days = CO_DAYS.map((x) => romeDay(x.off));
+    if (job && job.state !== 'done' && days.includes(job.date) && !isPast(job.date, job.clSlot.time)) return job;
+    tgSend('sendMessage', { chat_id: chatId, text: '⚪ This cart is no longer available.' }, { ui: true }).catch(() => {});
+    return null;
+  };
   let m;
   if ((m = d.match(/^cod_(\d)$/)) && CO_DAYS.some((x) => x.off === Number(m[1]))) {
     // Edit the message that was tapped, so each list keeps working on its own.
-    S.menuMsgs[chatId] = q.message.message_id;
+    S.menuMsgs[chatId] = msgId;
     await tgEdit(chatId, coDayText(Number(m[1])), coDayKb(Number(m[1])));
   } else if ((m = d.match(/^cco_(\d+)$/))) {
-    const job = S.jobs.find((j) => j.id === Number(m[1]));
-    const days = CO_DAYS.map((x) => romeDay(x.off));
-    // Only a cart of the next two days, and only its checkout link.
-    if (!job || job.state === 'done' || !days.includes(job.date) || isPast(job.date, job.clSlot.time)) {
-      await tgSend('sendMessage', { chat_id: chatId, text: '⚪ This cart is no longer available.' }, { ui: true });
-      return;
-    }
-    await jobAction('co', job, chatId, q.message.message_id, true);
+    const job = coJob(Number(m[1]));
+    if (!job) return;
+    // A full cart of 2+ tickets first asks how many to pay, as in the owner's chats.
+    if (job.state === 'held' && job.have >= 2 && job.have >= job.qty && !job.paying) return showCoPicker(chatId, job);
+    await jobAction('co', job, chatId, msgId, true);
+  } else if ((m = d.match(/^co(all|sp|spok)_(\d+)(?:_(\d))?$/))) {
+    if (!coJob(Number(m[2]))) return;
+    await coPickAction(m[1], Number(m[2]), Number(m[3] || 0), chatId, msgId);
   }
 }
 
