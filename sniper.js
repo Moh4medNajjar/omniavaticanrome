@@ -105,6 +105,8 @@ const S = {
   // Checkout-only groups (/checkout_group): they see the held carts of the next two days and
   // their checkout links, nothing else, and get no notifications.
   coChats: new Set(),
+  // A checkout group sees only the carts registered to it (job.coGroup); titles name them.
+  coTitles: {},
   owner: null,
   offset: 0,
   menuMsgs: {},
@@ -448,9 +450,11 @@ function saveState() {
     nextId: S.nextId,
     chats: [...S.chats],
     coChats: [...S.coChats],
+    coTitles: S.coTitles,
+    coGroupsSet: true,
     jobs: S.jobs.filter((j) => j.state !== 'done').map((j) => ({
       id: j.id, token: j.token, date: j.date, clSlot: j.clSlot, cmSlots: j.cmSlots, qty: j.qty, card: j.card,
-      startedAt: j.startedAt, attempts: j.attempts, msgs: j.msgs,
+      startedAt: j.startedAt, attempts: j.attempts, msgs: j.msgs, coGroup: j.coGroup || null,
       held: j.state === 'held' ? {
         cmSlot: j.cmSlot, codes: j.codes, cookies: j.client.jar, csrf: j.csrf,
         proxyUrl: j.proxyUrl, heldAt: j.heldAt, paying: j.paying, cart: j.cart, have: j.have, batches: j.batches,
@@ -473,6 +477,11 @@ async function loadState() {
   S.nextId = data.nextId || 1;
   for (const c of data.coChats || []) S.coChats.add(c);
   for (const c of data.chats || []) if (!S.coChats.has(c)) S.chats.add(c);
+  Object.assign(S.coTitles, data.coTitles || {});
+  // Before checkout groups saw only their registered carts, the one group saw them all:
+  // the first start of this version registers every saved job to that group.
+  const firstGroup = !data.coGroupsSet && S.coChats.size === 1 ? [...S.coChats][0] : null;
+  if (firstGroup) log(`🛒 Registering the saved jobs to checkout group ${firstGroup} (first start with per-group carts)`);
   if (!data.jobs?.length) return;
 
   log(`Restoring ${data.jobs.length} job(s)...`);
@@ -486,6 +495,7 @@ async function loadState() {
     Object.assign(job, {
       id: d.id, token: d.token || newToken(), startedAt: d.startedAt || Date.now(),
       attempts: d.attempts || 0, prevAttempts: d.attempts || 0, msgs: d.msgs || [],
+      coGroup: d.coGroup || firstGroup,
     });
     S.nextId = Math.max(S.nextId, job.id + 1);
     S.jobs.push(job);
@@ -812,7 +822,7 @@ function makeJob({ date, clSlot, cmSlots, qty, card = DEFAULT_CARD }) {
     state: 'hunting', gen: 0, huntReason: 'new',
     attempts: 0, prevAttempts: 0, startedAt: Date.now(), lastResult: '—', lastMs: 0, bad: 0, msgs: [],
     client: null, csrf: null, proxyUrl: null, cmSlot: null, codes: [], heldAt: 0, cart: null,
-    timer: null, busy: false, paying: 0, lastProxyAt: 0, swapAt: 0, rushUntil: 0,
+    timer: null, busy: false, paying: 0, lastProxyAt: 0, swapAt: 0, rushUntil: 0, coGroup: null,
     // Stacking: tickets in the cart so far, people announced to the site but not booked
     // yet, and a queue that keeps work on the cart session one step at a time.
     have: 0, pending: 0, batches: 1, renewals: 0, team: [], teamTimer: null, catchupTimer: null, swapHave: 0,
@@ -1813,6 +1823,8 @@ async function splitJob(job, n, chatId) {
     const part = makeJob({ date: job.date, clSlot: job.clSlot, cmSlots: job.cmSlots, qty: n, card: job.card });
     part.id = S.nextId++;
     part.splitChat = chatId;
+    // Split in a checkout group: both parts stay in it. From Omnia Ops the part starts unregistered.
+    part.coGroup = S.coChats.has(chatId) ? chatId : null;
     S.jobs.push(part);
     dropTeam(job);
     clearTimeout(job.timer);
@@ -2062,14 +2074,22 @@ function heldText(job, note) {
     `📅 ${job.date}\n🏛️ ${job.clSlot.time}\n` +
     `🎟️ Captured: ${job.have}/${job.qty} in one cart\n${stacking}${cart}` +
     `🔑 ${job.codes.join(', ')}\n` +
-    `⏱ Kept alive by the bot reading the cart every minute · safety re-hold every ${Math.round(KEEPALIVE_MS / 60e3)} min` +
+    `⏱ Kept alive by the bot reading the cart every minute · safety re-hold every ${Math.round(KEEPALIVE_MS / 60e3)} min\n` +
+    `${coGroupLine(job)}` +
     `${note ? `\n${note}` : ''}`;
 }
+
+// ── Checkout group of a cart ───────────────────────────
+const coGroupOf = (job) => (job.coGroup && S.coChats.has(job.coGroup) ? job.coGroup : null);
+const coTitle = (chatId) => S.coTitles[chatId] || `Group ${chatId}`;
+const coGroupLine = (job) => (coGroupOf(job)
+  ? `📌 Registered to <b>${esc(coTitle(job.coGroup))}</b>`
+  : '📌 Not registered to a checkout group (Omnia Ops only)');
 
 const stopKb = (job) => ({ inline_keyboard: [[{ text: '⏹ Stop hunting', callback_data: `stop_${job.id}` }]] });
 const heldKb = (job) => ({ inline_keyboard: [
   [{ text: job.have < job.qty ? `🛒 Checkout (${job.have} now)` : '🛒 Checkout', callback_data: `co_${job.id}` }, { text: '❌ Release', callback_data: `rel_${job.id}` }],
-  [{ text: '💳 I paid — stop re-holding', callback_data: `paid_${job.id}` }],
+  [{ text: '💳 I paid — stop re-holding', callback_data: `paid_${job.id}` }, { text: '📤 Send to', callback_data: `snd_${job.id}` }],
   ...(job.have < job.qty ? [[{ text: `🏁 Keep ${job.have}, stop hunting & check out`, callback_data: `fin_${job.id}` }]] : []),
 ] });
 
@@ -2809,12 +2829,13 @@ function jobsKb(cardKey = DEFAULT_CARD) {
   const when = (j) => `${j.date} ${j.clSlot.time}`;
   const rows = [...jobsOf(cardKey)].sort((a, b) => when(a).localeCompare(when(b))).flatMap((j) => (j.state === 'held'
     ? [
-      [{ text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} · 🎟 ${j.have < j.qty ? `${j.have}/${j.qty}` : j.have} tickets`, callback_data: 'noop' }],
+      [{ text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} · 🎟 ${j.have < j.qty ? `${j.have}/${j.qty}` : j.have} tickets · 📌 ${coGroupOf(j) ? coTitle(j.coGroup) : 'none'}`, callback_data: 'noop' }],
       [
         // Settle for what is caught: stop stacking, keep holding, the row turns green.
         ...(j.have < j.qty ? [{ text: `🏁 Keep ${j.have}`, callback_data: `fin_${j.id}` }] : []),
         { text: '🛒 Checkout', callback_data: `co_${j.id}` },
         { text: '❌ Release', callback_data: `rel_${j.id}` },
+        { text: '📤 Send to', callback_data: `snd_${j.id}` },
       ],
     ]
     : [
@@ -3051,13 +3072,13 @@ function romeDay(off) {
 }
 
 const cardShort = (j) => ((j.card || DEFAULT_CARD) === 'arena' ? 'Arena' : 'Colosseo');
-const coJobs = (date) => heldJobs().filter((j) => j.date === date && !isPast(j.date, j.clSlot.time))
+const coJobs = (date, chatId) => heldJobs().filter((j) => coGroupOf(j) === chatId && j.date === date && !isPast(j.date, j.clSlot.time))
   .sort((a, b) => a.clSlot.time.localeCompare(b.clSlot.time));
 
-function coDayText(off) {
+function coDayText(off, chatId) {
   const { label } = CO_DAYS.find((x) => x.off === off);
   const date = romeDay(off);
-  const jobs = coJobs(date);
+  const jobs = coJobs(date, chatId);
   const n = jobs.reduce((s, j) => s + j.have, 0);
   const head = `🛒 <b>${label} · ${date}</b>`;
   return jobs.length
@@ -3065,8 +3086,8 @@ function coDayText(off) {
     : `${head}\nNo held tickets for this day.`;
 }
 
-function coDayKb(off) {
-  const rows = coJobs(romeDay(off)).map((j) => [{
+function coDayKb(off, chatId) {
+  const rows = coJobs(romeDay(off), chatId).map((j) => [{
     text: `🛒 ${j.clSlot.time} · ${cardShort(j)} · 🎟 ${tickets(j.have)}`, callback_data: `cco_${j.id}`,
   }]);
   rows.push([
@@ -3083,16 +3104,17 @@ async function setCoCommands(chatId) {
     .catch((e) => log(`⚠️ Commands for checkout group ${chatId}: ${errText(e)}`));
 }
 
-async function makeCoChat(chatId) {
+async function makeCoChat(chatId, title) {
   S.chats.delete(chatId);
   S.coChats.add(chatId);
+  if (title) S.coTitles[chatId] = title;
   delete S.menuMsgs[chatId];
   saveState();
   log(`🛒 Chat ${chatId} is now checkout-only`);
   await setCoCommands(chatId);
   await tgSend('sendMessage', {
     chat_id: chatId, parse_mode: 'HTML', reply_markup: coMenuKb(),
-    text: '🛒 <b>Checkout group</b>\nThis group shows only the held tickets of today, tomorrow and the day after (Rome time), with their checkout links.\n/today · /tomorrow · /after_tomorrow',
+    text: '🛒 <b>Checkout group</b>\nThis group shows the held tickets sent to it from Omnia Ops, for today, tomorrow and the day after (Rome time), with their checkout links.\n/today · /tomorrow · /after_tomorrow',
   }, { ui: true });
 }
 
@@ -3100,7 +3122,7 @@ async function handleCoCommand(chatId, cmd) {
   const day = CO_DAYS.find((x) => `/${x.cmd}` === cmd);
   if (day) {
     S.menuMsgs[chatId] = null;
-    await tgEdit(chatId, coDayText(day.off), coDayKb(day.off));
+    await tgEdit(chatId, coDayText(day.off, chatId), coDayKb(day.off, chatId));
   } else if (cmd === '/start' || cmd === '/menu') {
     S.menuMsgs[chatId] = null;
     await tgEdit(chatId, '🛒 <b>Checkout group</b>\nPick a day.', coMenuKb());
@@ -3111,11 +3133,12 @@ async function handleCoCallback(q, chatId) {
   await tgSend('answerCallbackQuery', { callback_query_id: q.id }, { ui: true }).catch(() => {});
   const d = q.data || '';
   const msgId = q.message.message_id;
-  // Only a cart of the listed days: its checkout link, or a split to pay part of it.
+  // Only a cart registered to this group, of the listed days: its checkout link, or a split
+  // to pay part of it.
   const coJob = (id) => {
     const job = S.jobs.find((j) => j.id === id);
     const days = CO_DAYS.map((x) => romeDay(x.off));
-    if (job && job.state !== 'done' && days.includes(job.date) && !isPast(job.date, job.clSlot.time)) return job;
+    if (job && job.state !== 'done' && coGroupOf(job) === chatId && days.includes(job.date) && !isPast(job.date, job.clSlot.time)) return job;
     tgSend('sendMessage', { chat_id: chatId, text: '⚪ This cart is no longer available.' }, { ui: true }).catch(() => {});
     return null;
   };
@@ -3123,7 +3146,7 @@ async function handleCoCallback(q, chatId) {
   if ((m = d.match(/^cod_(\d)$/)) && CO_DAYS.some((x) => x.off === Number(m[1]))) {
     // Edit the message that was tapped, so each list keeps working on its own.
     S.menuMsgs[chatId] = msgId;
-    await tgEdit(chatId, coDayText(Number(m[1])), coDayKb(Number(m[1])));
+    await tgEdit(chatId, coDayText(Number(m[1]), chatId), coDayKb(Number(m[1]), chatId));
   } else if ((m = d.match(/^cco_(\d+)$/))) {
     const job = coJob(Number(m[1]));
     if (!job) return;
@@ -3133,6 +3156,55 @@ async function handleCoCallback(q, chatId) {
   } else if ((m = d.match(/^co(all|sp|spok)_(\d+)(?:_(\d))?$/))) {
     if (!coJob(Number(m[2]))) return;
     await coPickAction(m[1], Number(m[2]), Number(m[3] || 0), chatId, msgId);
+  }
+}
+
+// 📤 Send to (Omnia Ops only): registers a cart to one checkout group, moves it to another,
+// or takes it back. Only the registration changes; the cart itself is not touched.
+function sendToView(job) {
+  const now = coGroupOf(job);
+  const rows = [...S.coChats].map((c) => [{
+    text: `${c === now ? '✅ ' : ''}📤 Send to ${coTitle(c)}`, callback_data: `sndto_${job.id}_${c}`,
+  }]);
+  rows.push([{ text: `${now ? '' : '✅ '}🚫 Remove from group (Omnia Ops only)`, callback_data: `sndto_${job.id}_0` }]);
+  return {
+    text: `📤 <b>Send to a checkout group</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have || job.qty)}\n` +
+      `Now: ${now ? `<b>${esc(coTitle(now))}</b>` : 'not registered (Omnia Ops only)'}`,
+    kb: { inline_keyboard: rows },
+  };
+}
+
+async function sendToAction(id, target, chatId, msgId) {
+  const job = S.jobs.find((j) => j.id === id && j.state !== 'done');
+  const edit = (text, kb) => tgSend('editMessageText', {
+    chat_id: chatId, message_id: msgId, parse_mode: 'HTML', text, reply_markup: kb || { inline_keyboard: [] },
+  }, { ui: true }).catch(() => {});
+  if (target === null) { // the 📤 button: show the choices
+    if (!job) return;
+    const v = sendToView(job);
+    await tgSend('sendMessage', { chat_id: chatId, parse_mode: 'HTML', reply_markup: v.kb, text: v.text }, { ui: true });
+    return;
+  }
+  if (!job) { await edit('⚪ This job is no longer active.'); return; }
+  if (target && !S.coChats.has(target)) { await edit('⚠️ That checkout group no longer exists. Nothing was changed.'); return; }
+  const before = coGroupOf(job);
+  const name = `${job.date} ${job.clSlot.time} · ${tickets(job.have || job.qty)}`;
+  if ((target || null) === before) {
+    await edit(`📤 ${name}\nAlready ${before ? `registered to <b>${esc(coTitle(before))}</b>` : 'not registered to any group'}. Nothing changed.`);
+    return;
+  }
+  job.coGroup = target || null;
+  saveState();
+  log(`📤 ${jobName(job)}: ${before ? coTitle(before) : 'no group'} → ${target ? coTitle(target) : 'no group'}`);
+  await edit(target ? `📤 ${name}\n✅ Registered to <b>${esc(coTitle(target))}</b>${before ? ` (moved from ${esc(coTitle(before))})` : ''}`
+    : `📤 ${name}\n🚫 Removed from ${esc(coTitle(before))} — Omnia Ops only now`);
+  if (job.state === 'held' && job.msgs.length) editJobMsgs(job, heldText(job), heldKb(job));
+  if (target) {
+    await tgSend('sendMessage', {
+      chat_id: target, parse_mode: 'HTML',
+      text: `🛒 <b>New cart for checkout</b>\n📅 ${job.date} · 🏛️ ${job.clSlot.time} · ${cardShort(job)}\n🎟 ${tickets(job.have || job.qty)}\nTap below for the checkout link.`,
+      reply_markup: { inline_keyboard: [[{ text: '🛒 Checkout', callback_data: `cco_${job.id}` }]] },
+    }, { ui: true }).catch((e) => log(`⚠️ New-cart message to ${coTitle(target)}: ${errText(e)}`));
   }
 }
 
@@ -3159,6 +3231,8 @@ async function handleCallback(q) {
     if (job && job.have >= 2 && job.have >= job.qty && !job.paying) return showCoPicker(chatId, job);
   }
   if ((cp = d.match(/^co(all|sp|spok)_(\d+)(?:_(\d))?$/))) return coPickAction(cp[1], Number(cp[2]), Number(cp[3] || 0), chatId, msgId);
+  if ((cp = d.match(/^snd_(\d+)$/))) return sendToAction(Number(cp[1]), null, chatId, msgId);
+  if ((cp = d.match(/^sndto_(\d+)_(-?\d+)$/))) return sendToAction(Number(cp[1]), Number(cp[2]), chatId, msgId);
 
   const jb = d.match(/^(co|paid|paidok|rel|relok|keep|stop|resume|fin)_(\d+)$/);
   if (jb) {
@@ -3239,10 +3313,14 @@ async function handleCommand(msg) {
   const cmd = (msg.text || '').split('@')[0].split(' ')[0].toLowerCase();
   // Only the owner can turn a group into a checkout-only one, and never their own chat.
   if (cmd === '/checkout_group' && S.owner && msg.from?.id === S.owner && chatId !== S.owner) {
-    if (!S.coChats.has(chatId)) await makeCoChat(chatId);
+    if (!S.coChats.has(chatId)) await makeCoChat(chatId, msg.chat.title);
     return;
   }
-  if (S.coChats.has(chatId)) return handleCoCommand(chatId, cmd);
+  if (S.coChats.has(chatId)) {
+    // Keep the name shown on the 📤 Send to buttons up to date if the group is renamed.
+    if (msg.chat.title && S.coTitles[chatId] !== msg.chat.title) { S.coTitles[chatId] = msg.chat.title; saveState(); }
+    return handleCoCommand(chatId, cmd);
+  }
   if (!authorized(chatId, msg.from?.id)) {
     // Once a minute per chat, so a busy group can't flood the log.
     S.ignoredAt = S.ignoredAt || {};
@@ -3368,7 +3446,12 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
       { command: 'usage', description: 'Proxy consumption' },
       { command: 'refresh', description: 'Refresh calendar' },
     ] });
-    for (const c of S.coChats) await setCoCommands(c);
+    for (const c of S.coChats) {
+      await setCoCommands(c);
+      const r = await tgSend('getChat', { chat_id: c }).catch(() => null);
+      if (r?.result?.title) S.coTitles[c] = r.result.title;
+    }
+    saveState();
     tgPollLoop();
     await tgEdit(S.owner, `${mainMenuText()}\nBot started`, mainMenuKb());
   }
