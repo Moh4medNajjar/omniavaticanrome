@@ -10,6 +10,10 @@ node_modules/
 # Runtime state
 state.json
 
+# Sales sheet (secret) and local backups
+sheets/
+*.bak-*
+
 # Playwright artifacts
 test-results/
 playwright-report/

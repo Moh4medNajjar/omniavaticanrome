@@ -50,8 +50,32 @@ const HOLD_TTL_MS = 15 * 60e3;
 const CHECKOUT_ACTIVE_MS = 2 * 60e3;
 const SESSION_MAX_MS = 10 * 60e3;
 const CM_GAP_MIN = 60;
+// New rule: the Carcere time is at least this many hours after the Colosseo time. The site
+// hides Carcere times about 3 days before they start (on 22-23 Nov a time 63h ahead was
+// hidden, one 80h ahead shown), and a cart lives until its Colosseo time, so with this gap
+// its Carcere time stays shown for the cart's whole life. Looked for over this many days.
+const NR_CM_MIN_H = Number(process.env.NR_CM_MIN_H || 84);
+const NR_CM_DAYS = 6;
+// ── Daily rolling hold (Omnia Ops) ─────────────────────
+// Once a Rome day, each card's hold chain is extended one open day past its latest held
+// date, holding a fixed set of times at ROLL_QTY each. Only extends an existing chain;
+// never releases anything; idempotent per (card, date, time). See rollOnce().
+const ROLL_ENABLED = process.env.ROLL_ENABLED !== 'false';
+const ROLL_HOUR = Number(process.env.ROLL_HOUR || 9); // Rome hour it runs at
+const ROLL_QTY = Number(process.env.ROLL_QTY || 6);
+const ROLL_MAX_SKIP = Number(process.env.ROLL_MAX_SKIP || 14); // days to look past closed days
+const ROLL_TICK_MS = Number(process.env.ROLL_TICK_MS || 5 * 60e3); // how often the day-gate is checked
+// Pause the daily roll until this Rome date (YYYY-MM-DD, exclusive-of-earlier): it does
+// nothing on any day before it, then resumes on its own. Empty = never paused.
+const ROLL_SKIP_UNTIL = /^\d{4}-\d\d-\d\d$/.test(process.env.ROLL_SKIP_UNTIL || '') ? process.env.ROLL_SKIP_UNTIL : '';
+// Res-area times to hold per card; a nested array means "first listed of these" (so the
+// 15:15-or-15:00 slot books whichever the site shows that day, preferring 15:15).
+const ROLL_TIMES = {
+  carcer: ['12:30', '13:30', '14:30', ['15:15', '15:00']],
+  arena: ['12:00', '14:00', '15:00'],
+};
 const CM_SECURE_MS = 10 * 60e3;
-const SLOT_CACHE_MS = 10 * 60e3;
+const SLOT_CACHE_MS = Number(process.env.SLOT_CACHE_MS || 10 * 60e3);
 const CALENDAR_MAX_MS = 30 * 60e3;
 const PROBE_MS = 15e3;
 const MAX_QUICK_RENEWALS = 5;
@@ -66,6 +90,21 @@ const QUICK_RETRIES = 2;
 // (136 in-place re-holds, 2026-10-16). Two 30s timeouts ate most of the 2-minute margin
 // before the hold ran out on 2026-10-16 10:14.
 const CHECK_TIMEOUT_MS = 12e3;
+// How many held carts the minute keepalive reads at once. Sequential reads can't sweep a
+// large hold set inside the 15-min cart TTL once there are a few hundred carts, so reads
+// run in a small bounded pool (each cart still uses its own session; load stays bounded).
+const KEEPALIVE_CONC = Math.max(1, Number(process.env.KEEPALIVE_CONC || 8));
+// Global booking-rate cap. Every add-to-cart attempt (fresh hunt, re-hold, stacking,
+// split) passes a shared token bucket, so the total booking traffic to the site can never
+// exceed this rate no matter how many carts hunt or lose their holds at once — this is what
+// stops a wave of lost holds from re-hunting the site into a 502 storm. Keepalive reads are
+// NOT gated (a cart read, not a booking, is what keeps a hold alive), so holds survive even
+// if booking is fully throttled. Hold-protecting bookings take priority over fresh hunts.
+const SITE_BOOK_RATE = Math.max(0.5, Number(process.env.SITE_BOOK_RATE || 4)); // tokens/sec
+const SITE_BOOK_BURST = Math.max(1, Number(process.env.SITE_BOOK_BURST || 8));
+// Ceiling on simultaneous live carts, so keepalive reads alone can't out-grow the site's
+// capacity. New hunts are refused past this; existing holds are never touched.
+const MAX_HELD = Math.max(1, Number(process.env.MAX_HELD || 140));
 // While the site itself is failing, freeing the seats for a hand-over is the riskiest
 // move: the release can go through while the new bookings fail. So the quick way (which
 // frees nothing until the site has answered) is retried until the hold is this close to
@@ -107,8 +146,14 @@ const S = {
   coChats: new Set(),
   // A checkout group sees only the carts registered to it (job.coGroup); titles name them.
   coTitles: {},
+  // "New rule" control groups (/new_rule_group): they hunt with the Carcere a few days after
+  // the Colosseo (see nrCmSlots) and see only those carts; the other control chats (Omnia
+  // Ops) no longer see them. The owner's private chat sees both.
+  nrChats: new Set(),
   owner: null,
   offset: 0,
+  // The Rome day the daily rolling hold last ran, so a restart can't re-run it that day.
+  rollLastRun: '',
   menuMsgs: {},
   menuSeq: {}, // chatId -> count of menu taps, so late edits can tell the user moved on
   pickCard: {}, // chatId -> card key being set up in the menu
@@ -228,6 +273,19 @@ const PAY_POLL_MS = 5000;
 // confirmation are separate steps on the site: on 2026-10-24 one check, made the minute
 // the cart closed, missed a payment that went through.
 const PAY_CONFIRM_MS = Number(process.env.PAY_CONFIRM_SEC || 600) * 1000;
+// PILLAR 4 (Read-Lock) — a payment pause can never silently outlive the hold. While a cart
+// is paying the site redirects its cart page (302 → home) and reads cannot refresh the
+// 15-min lease, so the hold ticks down with nothing watching it: cart 748 sat "held" for two
+// days after a payment that never confirmed, its seats long gone. The watchdog is purely
+// time-based (it does not depend on a read landing, which is exactly what fails in the ghost
+// case): when a paying cart's hold gets within PAY_SAFETY_MS of lapsing, or the payment has
+// been pending longer than PAY_MAX_MS, the bot re-secures the seats (abandons the pause and
+// re-holds) rather than lose them. Re-securing at the edge of lapse never makes a real
+// payment worse — the seats would lapse anyway — and a last paidBySite check catches a
+// payment that did land. PAY_MAX_MS < HOLD_TTL_MS so a stall is always caught before lapse.
+const PAY_SAFETY_MS = Number(process.env.PAY_SAFETY_SEC || 240) * 1000; // re-secure this close to lapse
+const PAY_WARN_MS = Number(process.env.PAY_WARN_SEC || 420) * 1000;     // warn the checkout group first
+const PAY_MAX_MS = Number(process.env.PAY_MAX_SEC || 720) * 1000;       // hard ceiling on a payment pause
 
 function errText(e) {
   const parts = [];
@@ -374,6 +432,7 @@ const isDeadChat = (r) => (r.error_code === 400 && /chat not found/i.test(r.desc
 function dropChat(chat, why) {
   if (!S.chats.has(chat)) return;
   S.chats.delete(chat);
+  S.nrChats.delete(chat);
   for (const j of S.jobs) j.msgs = (j.msgs || []).filter((m) => m.chatId !== chat);
   // Whatever else was waiting for that chat would fail the same way.
   for (const it of tgq.items.filter((x) => x.chat === chat)) it.done({ ok: false, error_code: 400, description: why });
@@ -409,6 +468,25 @@ async function tgSure(method, body) {
 
 function tgNotify(text, kb) {
   for (const c of S.chats) {
+    tgSure('sendMessage', { chat_id: c, text, parse_mode: 'HTML', ...(kb ? { reply_markup: kb } : {}) });
+  }
+}
+
+// New-rule carts live in the new-rule groups, the others in Omnia Ops; the owner's private
+// chat sees both. Every message about one cart goes only to the chats that can see it.
+function isNr(job) { return job?.space === 'nr'; }
+function canSee(chatId, job) { return chatId === S.owner || S.nrChats.has(chatId) === isNr(job); }
+function audience(job) { return [...S.chats].filter((c) => canSee(c, job)); }
+function tgNotifyJob(job, text, kb) {
+  if (job?.quiet) return; // a quiet job (bulk backfill) never messages the groups
+  tgNotifyJobForce(job, text, kb);
+}
+
+// Money events (payment started, payment confirmed) are never backfill chatter, so they
+// reach the groups even for a quiet cart — otherwise a sold backfill cart would confirm
+// silently. The quiet flag only muffles hunting/holding noise, never a live sale.
+function tgNotifyJobForce(job, text, kb) {
+  for (const c of audience(job)) {
     tgSure('sendMessage', { chat_id: c, text, parse_mode: 'HTML', ...(kb ? { reply_markup: kb } : {}) });
   }
 }
@@ -451,11 +529,15 @@ function saveState() {
     chats: [...S.chats],
     coChats: [...S.coChats],
     coTitles: S.coTitles,
+    nrChats: [...S.nrChats],
     cmSeen: Object.fromEntries([...cmSeen].map(([d, m]) => [d, [...m.values()]])),
     coGroupsSet: true,
+    salesOut,
+    rollLastRun: S.rollLastRun,
     jobs: S.jobs.filter((j) => j.state !== 'done').map((j) => ({
       id: j.id, token: j.token, date: j.date, clSlot: j.clSlot, cmSlots: j.cmSlots, qty: j.qty, card: j.card,
       startedAt: j.startedAt, attempts: j.attempts, msgs: j.msgs, coGroup: j.coGroup || null,
+      space: j.space || null, cmPref: j.cmPref || null, quiet: j.quiet || false,
       held: j.state === 'held' ? {
         cmSlot: j.cmSlot, codes: j.codes, cookies: j.client.jar, csrf: j.csrf,
         proxyUrl: j.proxyUrl, heldAt: j.heldAt, paying: j.paying, cart: j.cart, have: j.have, batches: j.batches,
@@ -522,12 +604,17 @@ async function loadState() {
     return;
   }
   S.nextId = data.nextId || 1;
+  S.rollLastRun = data.rollLastRun || '';
   for (const c of data.coChats || []) S.coChats.add(c);
   for (const c of data.chats || []) if (!S.coChats.has(c)) S.chats.add(c);
   Object.assign(S.coTitles, data.coTitles || {});
+  for (const c of data.nrChats || []) if (S.chats.has(c)) S.nrChats.add(c);
   // Each saved job's own Carcere list, then the saved lists (fetched last, so newest) on top.
-  for (const d of data.jobs || []) noteCm(d.date, d.cmSlots);
+  // Each time goes under its own day: a new-rule job's Carcere is on a later day.
+  for (const d of data.jobs || []) for (const s of d.cmSlots || []) noteCm(slotDate(s) || d.date, [s]);
   for (const [d, list] of Object.entries(data.cmSeen || {})) noteCm(d, list);
+  for (const row of data.salesOut || []) if (!salesOut.some((r) => r.key === row.key)) salesOut.push(row);
+  if (salesOut.length) log(`📊 ${salesOut.length} sale(s) still to send to the sales sheet`);
   // Before checkout groups saw only their registered carts, the one group saw them all:
   // the first start of this version registers every saved job to that group.
   const firstGroup = !data.coGroupsSet && S.coChats.size === 1 ? [...S.coChats][0] : null;
@@ -545,7 +632,7 @@ async function loadState() {
     Object.assign(job, {
       id: d.id, token: d.token || newToken(), startedAt: d.startedAt || Date.now(),
       attempts: d.attempts || 0, prevAttempts: d.attempts || 0, msgs: d.msgs || [],
-      coGroup: d.coGroup || firstGroup,
+      coGroup: d.coGroup || firstGroup, space: d.space || null, cmPref: d.cmPref || null,
     });
     S.nextId = Math.max(S.nextId, job.id + 1);
     S.jobs.push(job);
@@ -591,7 +678,7 @@ async function loadState() {
     if (h) {
       log(`  ⚠️ ${jobName(job)} hold was lost while offline`);
       job.huntReason = 'lost';
-      tgNotify(`⚠️ <b>Lost ${jobName(job)}</b> while the bot was offline\n🎯 Hammering the slot again...`);
+      tgNotifyJob(job, `⚠️ <b>Lost ${jobName(job)}</b> while the bot was offline\n🎯 Hammering the slot again...`);
     }
     log(`  🎯 ${jobName(job)} — hunting`);
     hunt(job);
@@ -736,6 +823,54 @@ function cmCandidates(cmSlots, clSlot) {
     .sort((a, b) => mins(b.time) - mins(a.time));
 }
 
+// ── New rule: Carcere on a later day ───────────────────
+// Slot ids carry their own day (GRP_<n>_IND_2026-11-27_10:00).
+function slotDate(s) { return (s?.id || '').match(/_(\d{4}-\d\d-\d\d)_\d\d:\d\d$/)?.[1] || null; }
+// The day a Carcere slot is booked on: its own day for a new-rule job, the job's day otherwise.
+const cmDateOf = (job, s) => (isNr(job) && slotDate(s)) || job.date;
+// Wall-clock hours between two Rome times (the 1h DST shift does not matter at this scale).
+const wallMs = (date, time) => Date.parse(`${date}T00:00:00Z`) + mins(time) * 60e3;
+const addDays = (date, n) => { const d = new Date(`${date}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+
+// Carcere times NR_CM_MIN_H+ hours after the Colosseo time, earliest first, one per day+time.
+function nrCandidates(cmSlots, date, clTime) {
+  const base = wallMs(date, clTime);
+  const seen = new Set();
+  return (cmSlots || []).filter((s) => {
+    const d = slotDate(s);
+    if (!d || !s.time) return false;
+    const key = `${d} ${s.time}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return wallMs(d, s.time) - base >= NR_CM_MIN_H * 3600e3;
+  }).sort((a, b) => wallMs(slotDate(a), a.time) - wallMs(slotDate(b), b.time));
+}
+
+// The Carcere times the site shows right now for a new-rule job: the first two days with a
+// time far enough after the Colosseo time. Only what the site lists; nothing remembered.
+async function nrCmSlots(date, clTime, cardKey = DEFAULT_CARD) {
+  const first = addDays(date, Math.floor(NR_CM_MIN_H / 24));
+  return withScout(cardKey, async (c, csrf) => {
+    const out = [];
+    let days = 0;
+    for (let i = 0; i < NR_CM_DAYS && days < 2; i++) {
+      const day = addDays(first, i);
+      const ok = nrCandidates(await getSlots(c, csrf, 'CM', day, 0), date, clTime);
+      if (ok.length) { out.push(...ok); days++; }
+    }
+    return out;
+  });
+}
+
+// A job's Carcere choices, in the order they are tried.
+const jobCms = (job) => (isNr(job) ? nrCandidates(job.cmSlots, job.date, job.clSlot.time) : cmCandidates(job.cmSlots, job.clSlot));
+// The cart's own Carcere time first, then the others. (Old-rule jobs compare by time, as before.)
+const otherCms = (job) => [job.cmSlot, ...jobCms(job).filter((s) => (isNr(job) ? s.id !== job.cmSlot.id : s.time !== job.cmSlot.time))];
+const nrCmLabel = (job) => {
+  const s = job.cmSlot || job.cmPref || nrCandidates(job.cmSlots, job.date, job.clSlot.time)[0];
+  return s ? `${slotDate(s)} ${s.time}` : '?';
+};
+
 // ── Site operations ────────────────────────────────────
 // The session's party size must equal the ticket count, or the cart comes out broken.
 async function newSession(qty, { direct = false, card = CARDS[DEFAULT_CARD], owner = null } = {}) {
@@ -773,8 +908,15 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 // The reply re-renders the session's cart for that area, so `codes` lists whatever the
 // session holds after the call, including holds made by earlier (even failed) requests.
 // `ok` means the site answered normally; ok with no codes is a real "full".
-async function addToCart(sess, date, area, slot, qty) {
+async function addToCart(sess, date, area, slot, qty, { hi = true, bypass = false } = {}) {
   const areas = (sess.card || CARDS[DEFAULT_CARD]).areas;
+  // Wait for a global booking token. hi=true (default) covers every hold-protecting
+  // caller; only a fresh hunt passes hi=false so it yields to hold-protecting traffic.
+  // bypass=true skips the cap entirely: used only for re-booking seats the bot has
+  // JUST released during an in-place re-hold, where the seats are exposed until the
+  // re-book lands, so any wait would directly lose them. These are bounded (re-holds
+  // run at most MAX_REHOLDS at once) so they cannot flood the site.
+  if (!bypass) await bookToken(hi);
   const r = await sess.client.http('POST', `${BASE}/${LOC}/vouchers/create_or_update`, {
     headers: xhrHeaders(sess.csrf),
     form: {
@@ -861,6 +1003,29 @@ function release() {
   if (next) next(); else gate.free++;
 }
 
+// Global booking-rate limiter (token bucket). Every addToCart awaits a token here, so the
+// site never sees more than SITE_BOOK_RATE booking requests/sec in aggregate, however many
+// carts are hunting or re-hunting. Two lanes: `hi` (protecting an existing hold — re-hold,
+// securing a catch, stacking, split) drains before `lo` (a fresh hunt chasing seats we do
+// not hold), so a burst of fresh re-hunts can never starve the carts we already hold.
+const bookBucket = { tokens: SITE_BOOK_BURST, last: Date.now(), hi: [], lo: [], timer: null };
+function bookPump() {
+  const now = Date.now();
+  bookBucket.tokens = Math.min(SITE_BOOK_BURST, bookBucket.tokens + ((now - bookBucket.last) / 1000) * SITE_BOOK_RATE);
+  bookBucket.last = now;
+  while (bookBucket.tokens >= 1 && (bookBucket.hi.length || bookBucket.lo.length)) {
+    bookBucket.tokens -= 1;
+    (bookBucket.hi.length ? bookBucket.hi : bookBucket.lo).shift()();
+  }
+  if ((bookBucket.hi.length || bookBucket.lo.length) && !bookBucket.timer) {
+    const ms = Math.max(10, Math.ceil(((1 - bookBucket.tokens) / SITE_BOOK_RATE) * 1000));
+    bookBucket.timer = setTimeout(() => { bookBucket.timer = null; bookPump(); }, ms);
+  }
+}
+function bookToken(hi) {
+  return new Promise((resolve) => { (hi ? bookBucket.hi : bookBucket.lo).push(resolve); bookPump(); });
+}
+
 // A job re-catching its own seats goes first: its shots skip the budget and every
 // other hunt holds its fire until the rush is over.
 const rushing = (job) => job.rushUntil > Date.now();
@@ -869,9 +1034,10 @@ const othersRushing = (job) => S.jobs.some((j) => j !== job && rushing(j));
 const checkoutBusy = () => S.jobs.some((j) => j.state === 'held' && Date.now() - j.lastProxyAt < 60e3);
 
 // ── Jobs ───────────────────────────────────────────────
-function makeJob({ date, clSlot, cmSlots, qty, card = DEFAULT_CARD }) {
+function makeJob({ date, clSlot, cmSlots, qty, card = DEFAULT_CARD, space = null, quiet = false }) {
   return {
     id: 0, token: newToken(), date, clSlot, cmSlots, qty, card: CARDS[card] ? card : DEFAULT_CARD,
+    space: space === 'nr' ? 'nr' : null, cmPref: null, quiet: !!quiet,
     state: 'hunting', gen: 0, huntReason: 'new',
     attempts: 0, prevAttempts: 0, startedAt: Date.now(), lastResult: '—', lastMs: 0, bad: 0, msgs: [],
     client: null, csrf: null, proxyUrl: null, cmSlot: null, codes: [], heldAt: 0, cart: null,
@@ -883,25 +1049,39 @@ function makeJob({ date, clSlot, cmSlots, qty, card = DEFAULT_CARD }) {
   };
 }
 
-const jobName = (job) => `${job.qty}× ${job.date} ${job.clSlot.time}${(job.card && job.card !== DEFAULT_CARD) ? ` [${CARDS[job.card].label}]` : ''}`;
+const jobName = (job) => `${job.qty}× ${job.date} ${job.clSlot.time}${(job.card && job.card !== DEFAULT_CARD) ? ` [${CARDS[job.card].label}]` : ''}${isNr(job) ? ' [new rule]' : ''}`;
 const liveJobs = () => S.jobs.filter((j) => j.state !== 'done');
 const heldJobs = () => S.jobs.filter((j) => j.state === 'held');
 const huntingJobs = () => S.jobs.filter((j) => j.state === 'hunting' || j.state === 'securing');
 
-async function startJob(date, clSlot, qty, cardKey = DEFAULT_CARD) {
+async function startJob(date, clSlot, qty, cardKey = DEFAULT_CARD, { space = null, quiet = false } = {}) {
   if (isPast(date, clSlot.time)) throw new Error(`${date} ${clSlot.time} is already in the past`);
-  const day = await fetchSlots(date, false, cardKey);
-  if (!cmCandidates(day.cm, clSlot).length) {
-    throw new Error(`No Carcere time is ${CM_GAP_MIN}+ min before ${clSlot.time}`);
+  if (liveJobs().length >= MAX_HELD) {
+    throw new Error(`cart ceiling reached (${liveJobs().length}/${MAX_HELD}) — not starting new hunts so keepalive stays within the site's budget`);
   }
-  const job = makeJob({ date, clSlot, cmSlots: day.cm, qty, card: cardKey });
+  let cmSlots;
+  if (space === 'nr') {
+    cmSlots = await nrCmSlots(date, clSlot.time, cardKey);
+    if (!cmSlots.length) {
+      throw new Error(`The site shows no Carcere time ${NR_CM_MIN_H}h+ after ${date} ${clSlot.time} (looked ${NR_CM_DAYS} days from ${addDays(date, Math.floor(NR_CM_MIN_H / 24))})`);
+    }
+  } else {
+    const day = await fetchSlots(date, false, cardKey);
+    if (!cmCandidates(day.cm, clSlot).length) {
+      throw new Error(`No Carcere time is ${CM_GAP_MIN}+ min before ${clSlot.time}`);
+    }
+    cmSlots = day.cm;
+  }
+  const job = makeJob({ date, clSlot, cmSlots, qty, card: cardKey, space, quiet });
+  job.cmAt = Date.now();
   job.id = S.nextId++;
   S.jobs.push(job);
-  log(`🎯 Hunting ${jobName(job)}`);
+  log(`🎯 Hunting ${jobName(job)}${isNr(job) ? ` — Carcere from ${nrCmLabel(job)}` : ''}`);
   hunt(job);
   // The hunt does not wait for Telegram. If it is already over when a status message
-  // goes out, that message is closed instead of being tracked.
-  for (const c of S.chats) {
+  // goes out, that message is closed instead of being tracked. A quiet job (bulk backfill)
+  // posts nothing to the groups.
+  if (!job.quiet) for (const c of audience(job)) {
     if (job.huntReason !== 'new') break;
     const r = await tgSure('sendMessage', {
       chat_id: c, parse_mode: 'HTML', text: huntText(job), reply_markup: stopKb(job),
@@ -1037,7 +1217,9 @@ async function huntWorker(job, gen, sess, { after, delay, extra, rehold }) {
         if (!mine() || (!strikes && quitting())) break;
         t0 = Date.now();
         if (!suspectAt) suspectAt = t0;
-        r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, want);
+        // A fresh hunt (no re-hold, holding nothing yet) is the only low-priority booking:
+        // it yields the shared rate to re-holds/stacking that protect carts we already hold.
+        r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, want, { hi: rehold || job.have > 0 });
       } finally {
         if (!rush) release();
       }
@@ -1092,7 +1274,11 @@ async function huntWorker(job, gen, sess, { after, delay, extra, rehold }) {
 // Adds the Carcere half to the cart that already holds the Colosseo tickets, then
 // checks the real cart before calling it secured.
 async function secure(job, sess, clCodes, caughtAt, qty) {
-  const cands = cmCandidates(job.cmSlots, job.clSlot);
+  let cands = jobCms(job);
+  // New rule: the Carcere time the cart already had (re-hold, split) stays first, so the
+  // customer's Carcere does not move.
+  const pref = isNr(job) ? (job.cmSlot || job.cmPref) : null;
+  if (pref && slotDate(pref)) cands = [pref, ...cands.filter((s) => s.id !== pref.id)];
   const deadline = caughtAt + CM_SECURE_MS;
   let codes = clCodes;
   let why = `no Carcere time had ${qty} seats`;
@@ -1104,7 +1290,7 @@ async function secure(job, sess, clCodes, caughtAt, qty) {
         // second reply shows it, so the hold is credited to the right time.
         for (let k = 0; k < 2 && job.state === 'securing'; k++) {
           let r;
-          try { r = await addToCart(sess, job.date, 'CM', cm, qty); } catch (e) { noteError(e); continue; }
+          try { r = await addToCart(sess, cmDateOf(job, cm), 'CM', cm, qty); } catch (e) { noteError(e); continue; }
           codes = [...new Set([...codes, ...r.codes])];
           if (r.ok) break;
         }
@@ -1127,7 +1313,7 @@ async function secure(job, sess, clCodes, caughtAt, qty) {
         log(`⚠️ ${jobName(job)}: ${why} — hunting again`);
         if (!job.secureWarned) {
           job.secureWarned = true;
-          tgNotify(`⚠️ <b>${jobName(job)}</b>: caught the Colosseo seats but could not finish the cart (${esc(why)}).\n🎯 Hammering again...`);
+          tgNotifyJob(job, `⚠️ <b>${jobName(job)}</b>: caught the Colosseo seats but could not finish the cart (${esc(why)}).\n🎯 Hammering again...`);
         }
         hunt(job);
       }
@@ -1138,11 +1324,16 @@ async function secure(job, sess, clCodes, caughtAt, qty) {
 function setHeld(job, sess, cmSlot, codes, heldAt, cart, have) {
   Object.assign(job, {
     state: 'held', client: sess.client, csrf: sess.csrf, proxyUrl: sess.proxyUrl,
-    cmSlot, codes, heldAt, cart: cart || null, have, pending: 0, batches: 1, renewals: 0,
+    cmSlot, codes, heldAt, cart: cart || null, have, pending: 0, batches: 1, renewals: 0, keptAt: 0,
   });
   job.quickRetries = 0;
   if (!job.paying) scheduleKeepAlive(job, planRehold(job));
-  scheduleTeam(job);
+  // PILLAR 1 note — teams are NOT pre-built here any more. An intact cart is now kept by
+  // reads and never swaps, so a team scheduled at catch would be built ~1h later and expire
+  // unused (wasted Evomi). The only team consumer left is the broken-cart recovery swap, and
+  // swapToFreshSessions opens its sessions on demand BEFORE releasing anything (seats stay
+  // held while it opens); with no warm team it also uses the higher 75s swap floor, so it
+  // starts earlier and has time to open. Stacking still feeds job.team opportunistically.
   saveState();
   startTopUp(job);
 }
@@ -1227,15 +1418,15 @@ async function onCaught(job) {
     else await postHeldMsgs(job, job.splitChat && lost <= 0 ? '✂️ Split off for checkout' : note);
     if (lost > 0) {
       log(`⚠️ ${jobName(job)}: ${lost} seat(s) taken during the re-hold, kept ${job.have}`);
-      tgNotify(`⚠️ <b>${jobName(job)}</b>: someone took ${lost} seat(s) during the re-hold.\nKept ${job.have}, stacking to get the rest back.`);
+      tgNotifyJob(job, `⚠️ <b>${jobName(job)}</b>: someone took ${lost} seat(s) during the re-hold.\nKept ${job.have}, stacking to get the rest back.`);
       scheduleCatchup(job, job.swapAt);
     }
     sendSplitCheckout(job);
     return;
   }
-  editJobMsgs(job, `✅ Caught ${job.have} of ${jobName(job)} after ${job.attempts.toLocaleString('en')} tries — details below 👇`);
+  if (!job.quiet) editJobMsgs(job, `✅ Caught ${job.have} of ${jobName(job)} after ${job.attempts.toLocaleString('en')} tries — details below 👇`);
   job.msgs = [];
-  for (const chat of S.chats) {
+  if (!job.quiet) for (const chat of audience(job)) {
     const r = await tgSure('sendMessage', {
       chat_id: chat, parse_mode: 'HTML', text: heldText(job), reply_markup: heldKb(job),
     });
@@ -1477,9 +1668,9 @@ async function topUp(job) {
         if (!clNew.length) { baseline = r.text; return 0; }
 
         log(`🎉 Stacked ${want}× Colosseo ${job.clSlot.time} (${clNew.join(', ')}) — adding Carcere...`);
-        const cms = [job.cmSlot, ...cmCandidates(job.cmSlots, job.clSlot).filter((s) => s.time !== job.cmSlot.time)];
+        const cms = otherCms(job);
         for (const cm of cms) {
-          await addToCart(sess, job.date, 'CM', cm, want).catch(() => null);
+          await addToCart(sess, cmDateOf(job, cm), 'CM', cm, want).catch(() => null);
           const after = await cartInfo(sess);
           const cmNew = after.codes.filter((c) => !job.codes.includes(c) && !clNew.includes(c));
           if (!cmNew.length) continue;
@@ -1502,7 +1693,7 @@ async function topUp(job) {
         const done = job.have >= job.qty;
         log(`${done ? '✅' : '🟡'} ${jobName(job)}: now ${job.have}/${job.qty} in the cart (+${got})`);
         editJobMsgs(job, heldText(job), heldKb(job));
-        tgNotify(done
+        tgNotifyJob(job, done
           ? `✅ <b>All ${tickets(job.qty)} secured</b> — ${job.date} ${job.clSlot.time}\nPay now with 🛒 on the cart message.`
           : `🟡 <b>+${got} → ${job.have}/${job.qty} held</b> — ${job.date} ${job.clSlot.time}\nStill stacking the other ${job.qty - job.have}.`);
         if (done) sendSplitCheckout(job);
@@ -1559,7 +1750,7 @@ async function keepAlive(job) {
         log(`⚠️ ${jobName(job)}: the site no longer lists this time — re-hold skipped (nothing released), checking again in 2 min`);
         if (!job.goneWarned) {
           job.goneWarned = true;
-          tgNotify(`⚠️ <b>${esc(jobName(job))}</b>: the site no longer lists this time. The cart is still held; re-holds and splits are paused while the time is missing.`);
+          tgNotifyJob(job, `⚠️ <b>${esc(jobName(job))}</b>: the site no longer lists this time. The cart is still held; re-holds and splits are paused while the time is missing.`);
         }
         scheduleKeepAlive(job, 120e3);
         return;
@@ -1578,6 +1769,24 @@ async function keepAlive(job) {
     job.rushUntil = Date.now() + 20e3;
     const res = await renewInPlace(job, { inPlace: !teamReady(job) });
     job.rushUntil = 0;
+    if (res.kept) {
+      // LAYER 1 / PILLAR 1: the hold is intact and the read inside renewInPlace refreshed the
+      // site's 15-min lease — nothing was released or booked. No slowing session to swap, no
+      // team to build; just reschedule the next check. This is the steady state now: held
+      // carts ride on the minute reads, with zero release exposure.
+      job.quickRetries = 0;
+      // The read just re-secured the hold, so record when, for planRehold. A dedicated field
+      // (not heldAt, whose "last BOOKED" meaning the split-proof check depends on) keeps the
+      // next safety keepalive ~KEEPALIVE_MS out instead of letting an aged heldAt drive it to
+      // the 5s floor — a busy-loop now that Pillar 1 stops the heldAt-advancing leapfrog.
+      job.keptAt = Date.now();
+      if (!job.cart?.checked) recheckCart(job);
+      saveState();
+      scheduleKeepAlive(job, planRehold(job));
+      editJobMsgs(job, heldText(job), heldKb(job));
+      log(`♻️ ${jobName(job)} kept alive by read (intact, nothing released) in ${res.ms}ms (${res.steps})`);
+      return;
+    }
     if (res.noSpare) {
       await swapToFreshSessions(job);
       return;
@@ -1632,7 +1841,11 @@ async function keepAlive(job) {
 // When the next re-hold should start: on time, or moved up to 3 minutes earlier so it
 // starts at least REHOLD_SPACING_MS away from every other planned re-hold.
 function planRehold(job) {
-  const due = job.heldAt + KEEPALIVE_MS;
+  // Baseline is the last time the hold was confirmed — booked (heldAt) OR re-secured by a
+  // keepalive read (keptAt) — so an intact cart carried by reads schedules its next safety
+  // keepalive ~KEEPALIVE_MS out, never the past-due 5s floor. cartReadAt is deliberately NOT
+  // used here: the minute reads would otherwise push the keepalive out forever.
+  const due = Math.max(job.heldAt || 0, job.keptAt || 0) + KEEPALIVE_MS;
   const taken = heldJobs().filter((j) => j !== job && !j.paying && j.dueAt).map((j) => j.dueAt);
   const clash = (t) => taken.some((x) => Math.abs(x - t) < REHOLD_SPACING_MS);
   let t = due;
@@ -1691,6 +1904,19 @@ async function renewInPlace(job, { inPlace = true } = {}) {
         || before.codes.some((c) => !old.includes(c))) {
         throw new Error(`the cart is not as expected (${before?.people} people, ${before?.codes.length} codes)`);
       }
+      // PILLAR 1 (Read-Lock) — never release an intact cart. We reach here only with a cart
+      // that passed the all-codes-present check above, and the cleanCart read that confirmed
+      // it just refreshed the site's 15-min lease (measured: reads alone hold a seat with no
+      // upper limit). The old behaviour booked a second batch on spare seats and released the
+      // first (leapfrog), or handed the cart to fresh sessions (swap) after N rounds — both
+      // FREE seats for nothing, since the read already renewed the hold, and a release is the
+      // only way a seat we hold can be taken. So an intact cart is ALWAYS kept exactly where
+      // it is and carried by the reads. Booking is reserved for ADDING missing seats
+      // (stacking), never for keeping ones we already hold. If reads later stop landing, the
+      // cart reads back short/empty and the decay path (lostHold / fresh-session swap, with a
+      // team already in flight) rebuilds it then. The leapfrog/spare code below is now
+      // unreachable from the keepalive path and kept only for reference.
+      return { kept: true, ms: Date.now() - started, steps: steps() };
       // One question to the site says whether the slot has n spare seats. Without them
       // the leapfrog cannot work, and trying it anyway costs five requests.
       // The site failing is a reason to stop here, with nothing released yet, rather than
@@ -1704,9 +1930,19 @@ async function renewInPlace(job, { inPlace = true } = {}) {
         return false;
       });
       mark('spare?');
-      // No spare seats and a team is ready: the hand-over to the team is faster and
-      // keeps several requests in flight, so nothing in this cart is touched.
-      if (!spare && !inPlace) return { noSpare: true, freed: false };
+      // LAYER 1 — the fix for self-inflicted loss. We only reach here with an INTACT cart
+      // (it passed the all-codes-present check above), and the read that confirmed it just
+      // refreshed the site's 15-min hold lease — proven: a cart held 20 min on minute reads
+      // alone, zero re-holds (and it is why the minute reads keep every hold alive between
+      // re-holds). With NO spare seats, the only way to "re-hold" is to free the seats first:
+      // release-and-rebook in place (a bare gap) or hand them to a team (also a release, and
+      // its rebook shots are rate-capped, so under a burst the gap stretches too). Both free
+      // the seats for nothing — the read already renewed the hold. So with no spare, keep the
+      // seats exactly where they are and let the minute reads carry them. `kept` (not `how`)
+      // so the caller does not count this as a booking re-hold (no session swap, no team).
+      // If reads later stop landing, the cart reads back empty/short and the normal decay
+      // path (lostHold / fresh-session swap) rebuilds it then — with a team in flight.
+      if (!spare) return { kept: true, ms: Date.now() - started, steps: steps() };
       let bookedAt = Date.now();
       let info = before;
       if (spare) {
@@ -1739,10 +1975,10 @@ async function renewInPlace(job, { inPlace = true } = {}) {
         // From here until both halves are booked again the cart page must NOT be read:
         // reading it while the cart has no finished ticket wipes the cart, and whatever
         // is booked afterwards gets a code but belongs to no cart. Only replies are used.
-        const cms = [job.cmSlot, ...cmCandidates(job.cmSlots, job.clSlot).filter((s) => s.time !== job.cmSlot.time)];
+        const cms = otherCms(job);
         for (let i = 0; i < 12 && !made.length; i++) {
           bookedAt = Date.now();
-          const r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, n).catch(() => null);
+          const r = await addToCart(sess, job.date, cardOf(job).res, job.clSlot, n, { bypass: true }).catch(() => null);
           made = (r?.codes || []).filter((c) => !old.includes(c));
           if (!made.length) await sleep(300);
         }
@@ -1753,7 +1989,7 @@ async function renewInPlace(job, { inPlace = true } = {}) {
         last = Date.now();
         let cmSlot = null;
         for (const cm of cms) {
-          const r = await addToCart(sess, job.date, 'CM', cm, n).catch(() => null);
+          const r = await addToCart(sess, cmDateOf(job, cm), 'CM', cm, n, { bypass: true }).catch(() => null);
           const more = (r?.codes || []).filter((c) => !old.includes(c) && !made.includes(c));
           if (more.length) { made = [...made, ...more]; cmSlot = cm; break; }
         }
@@ -1767,9 +2003,9 @@ async function renewInPlace(job, { inPlace = true } = {}) {
       }
       const clNew = fresh(info);
       let cmSlot = null;
-      const cms = [job.cmSlot, ...cmCandidates(job.cmSlots, job.clSlot).filter((s) => s.time !== job.cmSlot.time)];
+      const cms = otherCms(job);
       for (const cm of cms) {
-        await addToCart(sess, job.date, 'CM', cm, n).catch(() => null);
+        await addToCart(sess, cmDateOf(job, cm), 'CM', cm, n).catch(() => null);
         info = await cartInfo(sess);
         if (fresh(info).length > clNew.length) { cmSlot = cm; break; }
       }
@@ -1854,6 +2090,9 @@ async function swapToFreshSessions(job) {
 // with its own checkout link (sent to the chat that asked); the rest stays in this job.
 // Everything that can fail is done before the release; until then the cart is untouched.
 const SPLIT_SHOOTERS = 3;
+// A split on a day the site no longer lists needs this cart to have been booked fresh
+// within this time (see splitJob).
+const SPLIT_PROOF_MS = 70 * 60e3;
 
 function splitBlocker(job, n) {
   if (job.state !== 'held') return 'the cart is not held right now';
@@ -1884,6 +2123,16 @@ async function splitJob(job, n, chatId) {
     const ids = await refreshSlotIds(job);
     if (ids === 'gone') return { error: 'the site no longer lists this time' };
     if (ids === 'unknown') return { error: 'could not check the time slot on the site, try again in a minute' };
+    if (ids === 'unlisted') {
+      // Nothing to check the id against. What proves this time still books is that this
+      // cart's own seats were booked fresh on it (catch or re-hold) a short while ago: the
+      // hourly re-hold frees and books them the same way a split does.
+      const age = Date.now() - (job.heldAt || 0);
+      if (!(age < SPLIT_PROOF_MS)) {
+        return { error: 'the site hides this day\'s times now (about 3 days before), and this cart has not been booked again recently — try again right after its next re-hold' };
+      }
+      log(`   ${jobName(job)}: the site lists no time this day — split allowed, this cart was booked fresh on it ${Math.round(age / 60e3)} min ago`);
+    }
     const rest = job.have - n;
     const open = (qty) => newSession(qty, { direct: REHOLD_DIRECT, card: cardOf(job), owner: job.id })
       .then((s) => { opened.push(s); return s; })
@@ -1895,7 +2144,9 @@ async function splitJob(job, n, chatId) {
       return { error: again || 'could not open enough sessions on the site' };
     }
 
-    const part = makeJob({ date: job.date, clSlot: job.clSlot, cmSlots: job.cmSlots, qty: n, card: job.card });
+    const part = makeJob({ date: job.date, clSlot: job.clSlot, cmSlots: job.cmSlots, qty: n, card: job.card, space: job.space });
+    // New rule: the part keeps the cart's Carcere time (secure tries it first).
+    if (isNr(job)) part.cmPref = job.cmSlot;
     part.id = S.nextId++;
     part.splitChat = chatId;
     // Split in a checkout group: both parts stay in it. From Omnia Ops the part starts unregistered.
@@ -1938,7 +2189,7 @@ async function splitJob(job, n, chatId) {
 // that asked for it as soon as all its tickets are held.
 async function postHeldMsgs(job, note) {
   job.msgs = [];
-  for (const chat of S.chats) {
+  if (!job.quiet) for (const chat of audience(job)) {
     const r = await tgSure('sendMessage', { chat_id: chat, parse_mode: 'HTML', text: heldText(job, note), reply_markup: heldKb(job) });
     if (r?.result?.message_id) job.msgs.push({ chatId: chat, msgId: r.result.message_id });
   }
@@ -1961,41 +2212,71 @@ function lostHold(job, why) {
   job.have = 0;
   job.pending = 0;
   job.huntReason = 'lost';
-  tgNotify(`⚠️ <b>Lost ${jobName(job)}</b>\n${esc(why)}\n🎯 Hammering the slot again...`);
+  tgNotifyJob(job, `⚠️ <b>Lost ${jobName(job)}</b>\n${esc(why)}\n🎯 Hammering the slot again...`);
   hunt(job);
 }
 
 // Only a 302 (empty cart) proves a hold is gone; network errors are not evidence.
-async function checkHeldJobs() {
-  for (const job of heldJobs()) {
-    // A cart closed during its payment is left to watchPayment.
-    if (job.busy || job.payClosedAt) continue;
-    const client = job.client;
-    let r;
-    // A short limit keeps a round over all carts short even when the site is slow.
-    try { r = await client.http('GET', CHECKOUT_URL, { timeout: CHECK_TIMEOUT_MS }); } catch (e) {
-      cartTrouble(job, client, `the cart page could not be read (${errText(e)})`);
-      continue;
-    }
-    noteCartRead(client, r);
-    if (job.state !== 'held' || job.client !== client || job.busy) continue;
-    if (!cartIsEmpty(r)) {
-      const real = r.status === 200 && r.text.includes('/vouchers/pay');
-      const missing = real ? job.codes.filter((c) => !r.text.includes(c)) : [];
-      if (!real) cartTrouble(job, client, `the cart page answered HTTP ${r.status}`);
-      else if (missing.length) cartTrouble(job, client, `the cart page no longer lists ${missing.join(', ')}`);
-      else job.cartTrouble = 0;
-      continue;
-    }
-    if (job.paying) {
-      if (await paidBySite(client)) { await announcePurchase(job); continue; }
-      // The confirmation can show up after the cart closes: watchPayment keeps looking.
-      job.payClosedAt = Date.now();
-      log(`🧾 Cart closed during the payment of ${jobName(job)} — waiting up to ${fmtDur(PAY_CONFIRM_MS)} for the site's confirmation`);
-    } else {
-      lostHold(job, 'the site emptied the cart');
+// Reads one held cart and reacts exactly as the old sequential loop did (the body is
+// unchanged; `continue` became `return`). Safe to run several at once: each cart has its
+// own session and only ever touches its own job; JS stays single-threaded, so the shared
+// bits (salesOut push, job fields) never race, they only interleave at await points.
+async function checkOneHeldJob(job) {
+  // A cart closed during its payment is left to watchPayment.
+  if (job.busy || job.payClosedAt) return;
+  const client = job.client;
+  if (!client) return;
+  let r;
+  // A short limit keeps the read quick even when the site is slow.
+  // PILLAR 3 (Read-Lock) — read through the cart's own (proxied) session FIRST, so read
+  // traffic stays spread across the per-session proxy IPs and never concentrates on the
+  // server's one IP (which the site's anti-bot could throttle). If that route fails — the
+  // proxy/Evomi balance draining is the case that used to strand carts — fall back to a
+  // DIRECT read from the server's own IP: the cart session is tied to its cookies, not its
+  // IP (measured 2026-10-16), so the hold stays alive even with the proxy completely down.
+  try {
+    r = await client.http('GET', CHECKOUT_URL, { timeout: CHECK_TIMEOUT_MS });
+  } catch (e1) {
+    try {
+      r = await client.http('GET', CHECKOUT_URL, { timeout: CHECK_TIMEOUT_MS, direct: true });
+    } catch (e2) {
+      cartTrouble(job, client, `the cart page could not be read (${errText(e2)})`);
+      return;
     }
   }
+  noteCartRead(client, r);
+  if (job.state !== 'held' || job.client !== client || job.busy) return;
+  if (!cartIsEmpty(r)) {
+    const real = r.status === 200 && r.text.includes('/vouchers/pay');
+    const missing = real ? job.codes.filter((c) => !r.text.includes(c)) : [];
+    if (!real) cartTrouble(job, client, `the cart page answered HTTP ${r.status}`);
+    else if (missing.length) cartTrouble(job, client, `the cart page no longer lists ${missing.join(', ')}`);
+    else job.cartTrouble = 0;
+    return;
+  }
+  if (job.paying) {
+    if (await paidBySite(client)) { await announcePurchase(job); return; }
+    // The confirmation can show up after the cart closes: watchPayment keeps looking.
+    job.payClosedAt = Date.now();
+    log(`🧾 Cart closed during the payment of ${jobName(job)} — waiting up to ${fmtDur(PAY_CONFIRM_MS)} for the site's confirmation`);
+  } else {
+    lostHold(job, 'the site emptied the cart');
+  }
+}
+
+// One keepalive sweep over every held cart, reading up to KEEPALIVE_CONC of them at once
+// so even a few hundred carts are all refreshed well inside their 15-min TTL. The snapshot
+// is taken once; a cart that finishes or is lost mid-sweep is re-checked by its own body.
+async function checkHeldJobs() {
+  const jobs = heldJobs();
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const job = jobs[next++];
+      await checkOneHeldJob(job).catch((e) => log(`⚠️ Cart check ${jobName(job)}: ${errText(e)}`));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(KEEPALIVE_CONC, jobs.length) || 1 }, worker));
 }
 
 // The minute check could not confirm a held cart. While the site itself is failing that
@@ -2042,9 +2323,55 @@ async function stopJob(job, { keep = false, head } = {}) {
 function resumeReholds(job) {
   if (job.state !== 'held' || !job.paying || job.payClosedAt) return;
   job.paying = 0;
+  job.payWarned = false;
   scheduleKeepAlive(job, planRehold(job));
   saveState();
   startTopUp(job);
+}
+
+// PILLAR 4 — the pure, time-only decision for a paying cart. No reads, no side effects, so
+// it is exhaustively unit-testable and it fires even when reads are throwing (the ghost
+// case). `left` is the hold's own holdLeft; `payAge` is how long the payment has been
+// pending. Returns one of: 'ok' (leave it), 'warn' (tell the group time is short),
+// 'resecure' (abandon the pause and re-hold before the seats lapse).
+function payVerdict({ left, payAge }) {
+  if (left <= PAY_SAFETY_MS || payAge >= PAY_MAX_MS) return 'resecure';
+  if (left <= PAY_WARN_MS) return 'warn';
+  return 'ok';
+}
+
+// Tell the checkout group the pay window is closing, once.
+function warnPaySoon(job) {
+  if (job.payWarned) return;
+  job.payWarned = true;
+  const left = Math.max(0, holdLeft(job));
+  tgNotifyJobForce(job, `⏳ <b>Finish the payment soon</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\n` +
+    `About ${fmtDur(left)} left before the bot re-secures these seats to keep them. If you are mid-payment, complete it now.`);
+}
+
+// The seats are about to lapse with the payment unconfirmed. Keeping them beats a stalled
+// checkout: abandon the pause and re-hold at once. A last confirmation check first, in case
+// the payment just landed; then clear `paying`, which lets the normal re-hold/read path (and,
+// if the seats are already gone, the decay path) take over. Never leaves a silent ghost.
+async function resecurePayingCart(job) {
+  if (job.resecuring || job.state !== 'held' || !job.paying || job.busy || job.payClosedAt) return;
+  job.resecuring = true;
+  try {
+    if (await paidBySite(job.client).catch(() => false)) { await announcePurchase(job); return; }
+    const waited = fmtDur(Date.now() - job.paying);
+    log(`🛟 ${jobName(job)}: payment unconfirmed after ${waited} and the hold is about to lapse — re-securing the seats (pause abandoned)`);
+    job.paying = 0;
+    job.payWarned = false;
+    tgNotifyJobForce(job, `🛟 <b>Seats re-secured</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\n` +
+      `The payment did not confirm in time, so the bot re-secured the seats rather than let them lapse. ` +
+      `The checkout link is live again — please start the payment again. If you had already paid, the voucher still arrives by email; do not pay twice.`);
+    scheduleKeepAlive(job, 1000);
+    startTopUp(job);
+    saveState();
+    editJobMsgs(job, heldText(job), heldKb(job));
+  } finally {
+    job.resecuring = false;
+  }
 }
 
 function announcePayStarted(job) {
@@ -2052,7 +2379,7 @@ function announcePayStarted(job) {
   saveState();
   const left = fmtDur(Math.max(0, holdLeft(job)));
   log(`💳 Payment started for ${jobName(job)} — re-holding paused`);
-  tgNotify(
+  tgNotifyJobForce(job,
     `💳 <b>Payment started</b> — ${jobName(job)}\nRe-holding is paused so the cart is not touched.\n` +
     `⏱ The hold has about ${left} left: finish the payment before then.`,
     payKb(job),
@@ -2084,8 +2411,73 @@ async function thankYouPage(client) {
 async function announcePurchase(job) {
   if (job.state !== 'held') return;
   log(`🎉 Payment confirmed by the site for ${jobName(job)}`);
-  tgNotify(`🎉 <b>Payment successful</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\nThe site shows its order confirmation. The voucher goes to the email given at checkout.`);
+  try { recordSale(job); } catch (e) { log(`⚠️ Sales sheet: could not queue the sale (${errText(e)})`); }
+  tgNotifyJobForce(job, `🎉 <b>Payment successful</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\nThe site shows its order confirmation. The voucher goes to the email given at checkout.`);
   await stopJob(job, { keep: true, head: '🎉 <b>Purchased</b> — the site confirmed the payment' });
+}
+
+// ── Sales sheet ────────────────────────────────────────
+// Each sale the site confirmed becomes a row in a Google Sheet, through an Apps Script web
+// app (sheets/sales.gs). The row waits in state.json until the sheet has it, so a slow or
+// broken Google never holds up a cart and a restart skips no sale; the sheet drops repeats
+// by key. Off while SALES_SHEET_URL is unset.
+const SALES_URL = process.env.SALES_SHEET_URL || '';
+const SALES_KEY = process.env.SALES_SHEET_KEY || '';
+const SALES_WARN_MS = 30 * 60e3;
+const salesOut = []; // rows the sheet has not confirmed yet
+const salesFail = { since: 0, warned: false };
+let salesBusy = false;
+
+const localStamp = (d = new Date()) => d.toLocaleString('sv-SE', { timeZone: 'Europe/Rome' });
+
+function recordSale(job) {
+  if (!SALES_URL) return;
+  const key = `${job.id}:${[...job.codes].sort().join(',')}`;
+  if (salesOut.some((r) => r.key === key)) return;
+  salesOut.push({
+    key, loggedAt: localStamp(), date: job.date, time: job.clSlot.time, tickets: job.have,
+    type: `${cardOf(job).label}${isNr(job) ? ` · new rule, Carcere ${nrCmLabel(job)}` : ''}`, total: job.cart?.total ?? '', group: job.coGroup ? coTitle(job.coGroup) : '',
+    codes: job.codes.join(', '), job: job.id,
+  });
+  saveState();
+  flushSales().catch(() => {});
+}
+
+async function flushSales() {
+  if (salesBusy || !SALES_URL || !salesOut.length) return;
+  salesBusy = true;
+  try {
+    while (salesOut.length) {
+      const row = salesOut[0];
+      // Apps Script answers a POST with a redirect to its result; fetch follows it.
+      const r = await fetch(SALES_URL, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain' }, redirect: 'follow',
+        body: JSON.stringify({ secret: SALES_KEY, ...row }), signal: AbortSignal.timeout(30e3),
+      });
+      const text = await r.text();
+      let res = null; try { res = JSON.parse(text); } catch {}
+      if (!r.ok || !res?.ok) throw new Error(res?.error || `HTTP ${r.status}${res ? '' : ', not the sheet script\'s answer'}`);
+      salesOut.shift();
+      saveState();
+      log(`📊 Sale in the sheet: ${row.tickets}× ${row.date} ${row.time} [${row.type}]${res.dup ? ' (was already there)' : ''}`);
+    }
+    if (salesFail.since) {
+      log('📊 Sales sheet reachable again');
+      if (salesFail.warned) tgNotify('✅ <b>Sales sheet reachable again</b> — every waiting sale is in it now.');
+      salesFail.since = 0; salesFail.warned = false;
+    }
+  } catch (e) {
+    if (!salesFail.since) {
+      salesFail.since = Date.now();
+      log(`⚠️ Sales sheet: ${errText(e)} — ${salesOut.length} sale(s) kept, retrying every 3 min`);
+    }
+    if (!salesFail.warned && Date.now() - salesFail.since >= SALES_WARN_MS) {
+      salesFail.warned = true;
+      tgNotify(`⚠️ <b>Sales sheet unreachable</b> for 30 min (${esc(errText(e))}).\n${salesOut.length} sale(s) waiting — they are kept and sent once it works again.`);
+    }
+  } finally {
+    salesBusy = false;
+  }
 }
 
 async function watchPayment(job) {
@@ -2099,7 +2491,7 @@ async function watchPayment(job) {
     if (ty.note !== lastNote) log(`   ${jobName(job)}: thank-you page — ${ty.note}`);
     lastNote = ty.note;
     if (job.payClosedAt && Date.now() - job.payClosedAt >= PAY_CONFIRM_MS && job.state === 'held') {
-      tgNotify(`🧾 <b>Cart closed after payment</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\n` +
+      tgNotifyJobForce(job, `🧾 <b>Cart closed after payment</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have)}\n` +
         'The site turned the cart into an order, but never showed the bot its confirmation page. ' +
         'Check the voucher email to be sure the payment went through.');
       return stopJob(job, { keep: true, head: '🧾 <b>Cart closed after payment</b> — job finished, check the voucher email' });
@@ -2130,7 +2522,8 @@ function huntText(job) {
   const captured = job.state === 'securing'
     ? `🎟️ Colosseo ${job.qty}/${job.qty} ✅ · Carcere ⏳ adding...`
     : `🎟️ Captured: 0/${job.qty}`;
-  return `${title} ${tickets(job.huntReason === 'swap' ? job.have : job.qty)}</b>\n📅 ${job.date}\n🏛️ ${job.clSlot.time}\n\n` +
+  return `${title} ${tickets(job.huntReason === 'swap' ? job.have : job.qty)}</b>\n📅 ${job.date}\n🏛️ ${job.clSlot.time}\n` +
+    `${isNr(job) ? `⛓️ Carcere ${job.cmSlot || job.cmPref ? '' : 'from '}${nrCmLabel(job)} (new rule)\n` : ''}\n` +
     `${captured}\n` +
     `🔁 ${job.attempts.toLocaleString('en')} tries · ⏱️ ${fmtDur(Date.now() - job.startedAt)}\n` +
     `Last: ${last}${job.lastMs ? ` (${job.lastMs}ms)` : ''}`;
@@ -2147,6 +2540,7 @@ function heldText(job, note) {
     : `🧲 Stacking the other ${job.qty - job.have}: ${job.topTries.toLocaleString('en')} tries · last ${last}\n`;
   return `${full ? `✅ <b>${tickets(job.qty)} secured!</b>` : `🟡 <b>${job.have} of ${job.qty} tickets held</b> — collecting the rest`}\n\n` +
     `📅 ${job.date}\n🏛️ ${job.clSlot.time}\n` +
+    `${isNr(job) ? `⛓️ Carcere ${nrCmLabel(job)} (new rule: Carcere on a later day)\n` : ''}` +
     `🎟️ Captured: ${job.have}/${job.qty} in one cart\n${stacking}${cart}` +
     `🔑 ${job.codes.join(', ')}\n` +
     `⏱ Kept alive by the bot reading the cart every minute · safety re-hold every ${Math.round(KEEPALIVE_MS / 60e3)} min\n` +
@@ -2157,9 +2551,10 @@ function heldText(job, note) {
 // ── Checkout group of a cart ───────────────────────────
 const coGroupOf = (job) => (job.coGroup && S.coChats.has(job.coGroup) ? job.coGroup : null);
 const coTitle = (chatId) => S.coTitles[chatId] || `Group ${chatId}`;
+const homeName = (job) => (isNr(job) ? 'Omnia New Rule' : 'Omnia Ops');
 const coGroupLine = (job) => (coGroupOf(job)
   ? `📌 Registered to <b>${esc(coTitle(job.coGroup))}</b>`
-  : '📌 Not registered to a checkout group (Omnia Ops only)');
+  : `📌 Not registered to a checkout group (${homeName(job)} only)`);
 
 const stopKb = (job) => ({ inline_keyboard: [[{ text: '⏹ Stop hunting', callback_data: `stop_${job.id}` }]] });
 const heldKb = (job) => ({ inline_keyboard: [
@@ -2195,7 +2590,7 @@ function statusTicker() {
 
     if (job.bad >= 30 && !job.badWarned) {
       job.badWarned = true;
-      tgNotify(`⚠️ <b>${jobName(job)}</b>: the site is not answering normally (${esc(job.lastResult)}).\nStill retrying with new sessions.`);
+      tgNotifyJob(job, `⚠️ <b>${jobName(job)}</b>: the site is not answering normally (${esc(job.lastResult)}).\nStill retrying with new sessions.`);
     }
     if (!job.bad) job.badWarned = false;
 
@@ -2208,7 +2603,7 @@ function statusTicker() {
       // "Full" proves only that the seats are held: by another buyer, or by a booking of
       // ours whose reply was lost while the site was failing. Either hold ends within 15 min.
       log(`⚠️ ${jobName(job)}: the re-hold did not get the seats back (the site says full) — hammering to get them back`);
-      tgNotify(`⚠️ <b>${jobName(job)}</b>: the re-hold did not get the seats back — the site says the slot is full.\n` +
+      tgNotifyJob(job, `⚠️ <b>${jobName(job)}</b>: the re-hold did not get the seats back — the site says the slot is full.\n` +
         `Someone else may hold them, or a booking made while the site was failing. Such a hold ends within 15 min.\n🎯 Hammering to get them back...`);
       // Back to a full hunt: take any number of seats again, up to the whole order.
       if (job.state === 'hunting') { job.have = 0; hunt(job); scheduleCatchup(job, job.swapAt); }
@@ -2247,6 +2642,13 @@ function mergeCm(old, fresh) {
   const byTime = new Map((old || []).map((s) => [s.time, s]));
   for (const s of fresh || []) byTime.set(s.time, s);
   return [...byTime.values()].sort((a, b) => a.time.localeCompare(b.time));
+}
+// The same for a new-rule job, whose Carcere times span several days: keyed by day + time.
+function mergeCmDated(old, fresh) {
+  const key = (s) => `${slotDate(s) || ''} ${s.time}`;
+  const byKey = new Map((old || []).map((s) => [key(s), s]));
+  for (const s of fresh || []) byKey.set(key(s), s);
+  return [...byKey.values()].sort((a, b) => key(a).localeCompare(key(b)));
 }
 // Carcere ids of 14 Nov read from the site on 13 Nov, to give back the times that the
 // lists of 14 Nov had already dropped from the carts in memory and in state.json.
@@ -2288,21 +2690,37 @@ async function scanCm() {
 // seats and books them again on it loses them: 6 tickets of 13 Nov 12:30 that way. Every
 // release-first step checks the ids first, with a fresh list (full slots are listed too).
 // 'same' | 'changed' (the job now has the new ids) | 'gone' (the site lists the day but
-// not this time) | 'unknown' (no answer, or an answer too odd to act on).
+// not this time) | 'unlisted' (no Colosseo time listed that day at all) | 'unknown' (no
+// answer, or an answer too odd to act on).
 async function refreshSlotIds(job) {
   const card = cardOf(job);
+  // A new-rule cart's Carcere is on its own, later day: that day's list is the one to check.
+  const cmDay = isNr(job) ? (slotDate(job.cmSlot) || slotDate(job.cmPref) || job.date) : job.date;
   let lists;
   try {
     lists = await Promise.race([
       withScout(card.key, async (c, csrf) => [
-        await getSlots(c, csrf, card.res, job.date, 0), await getSlots(c, csrf, 'CM', job.date, 0)]),
+        await getSlots(c, csrf, card.res, job.date, 0), await getSlots(c, csrf, 'CM', cmDay, 0)]),
       sleep(CHECK_TIMEOUT_MS).then(() => { throw new Error('timed out'); }),
     ]);
   } catch (e) {
     log(`   ${jobName(job)}: could not check the slot id (${errText(e)})`);
     return 'unknown';
   }
-  noteCm(job.date, lists[1]);
+  noteCm(cmDay, lists[1]);
+  // The new rule is meant to keep the cart's Carcere time shown on the site for its whole
+  // life. If the site hides it anyway, say so once (nothing is changed: re-holds go on).
+  if (isNr(job) && job.cmSlot && lists[0]?.length && !lists[1]?.some((s) => s.time === job.cmSlot.time)) {
+    if (!job.cmHiddenWarned) {
+      job.cmHiddenWarned = true;
+      log(`⚠️ ${jobName(job)}: the site no longer shows its Carcere ${nrCmLabel(job)}`);
+      tgNotifyJob(job, `⚠️ <b>${esc(jobName(job))}</b>: the site no longer shows this cart's Carcere time (${esc(nrCmLabel(job))}). The cart is still held.`);
+    }
+  }
+  // Since 17 Nov the site lists no Colosseo time at all for days less than about 3 days
+  // ahead, though they still book. 'unlisted' only when the Carcere list of the same
+  // session is there, so an odd or broken reply is not mistaken for it.
+  if (!lists[0]?.length && lists[1]?.length) return 'unlisted';
   return applySlotIds(job, lists[0], lists[1]);
 }
 
@@ -2328,13 +2746,102 @@ function applySlotIds(job, cl, cm) {
         changed = true;
       }
     }
-    job.cmSlots = mergeCm(job.cmSlots, cm);
+    job.cmSlots = isNr(job) ? mergeCmDated(job.cmSlots, cm) : mergeCm(job.cmSlots, cm);
   }
   if (changed && job.state === 'held') {
-    tgNotify(`ℹ️ <b>${esc(jobName(job))}</b>: the site changed this time slot's id. The cart is still held; the bot now uses the new id.`);
+    tgNotifyJob(job, `ℹ️ <b>${esc(jobName(job))}</b>: the site changed this time slot's id. The cart is still held; the bot now uses the new id.`);
     saveState();
   }
   return changed ? 'changed' : 'same';
+}
+
+// ── Daily rolling hold ─────────────────────────────────
+// Live Omnia-Ops (old-rule) jobs for a card, and the latest date among them.
+const opsJobsOf = (cardKey) => liveJobs().filter((j) => j.card === cardKey && !isNr(j));
+const latestOpsDate = (cardKey) => opsJobsOf(cardKey).reduce((m, j) => (j.date > m ? j.date : m), '');
+
+// The res-area slot objects to hold on a given day, in order, resolving each spec against
+// what the site actually lists (a nested spec picks the first listed of its alternatives).
+function rollSlots(cardKey, clSlots) {
+  const byTime = new Map((clSlots || []).map((s) => [s.time, s]));
+  const out = [];
+  const missing = [];
+  for (const spec of ROLL_TIMES[cardKey]) {
+    const alts = Array.isArray(spec) ? spec : [spec];
+    const hit = alts.find((t) => byTime.has(t));
+    if (hit) out.push(byTime.get(hit));
+    else missing.push(alts.join('/'));
+  }
+  return { slots: out, missing };
+}
+
+// Extend one card's chain by one open day. Appends a human line to `summary`.
+async function rollCard(cardKey, summary) {
+  const label = CARDS[cardKey].label;
+  const latest = latestOpsDate(cardKey);
+  if (!latest) { summary.push(`• ${label}: no current holds — nothing to extend`); return; }
+
+  // First open day strictly after the latest held date (skip closed/empty days).
+  let target = null; let day = null; const skipped = [];
+  for (let i = 1; i <= ROLL_MAX_SKIP; i++) {
+    const d = addDays(latest, i);
+    if (isPast(d, '23:59')) continue;
+    let fetched;
+    try { fetched = await fetchSlots(d, false, cardKey); } catch (e) { skipped.push(`${d} (${noteError(e)})`); continue; }
+    if (rollSlots(cardKey, fetched.cl).slots.length) { target = d; day = fetched; break; }
+    skipped.push(d);
+  }
+  if (!target) {
+    summary.push(`• ${label}: no open day with the wanted times in ${ROLL_MAX_SKIP} days after ${latest}`);
+    return;
+  }
+
+  const { slots, missing } = rollSlots(cardKey, day.cl);
+  const started = []; const existed = []; const failed = [];
+  for (const slot of slots) {
+    if (opsJobsOf(cardKey).some((j) => j.date === target && j.clSlot.time === slot.time)) { existed.push(slot.time); continue; }
+    try {
+      await startJob(target, slot, ROLL_QTY, cardKey, { space: null });
+      started.push(slot.time);
+    } catch (e) {
+      failed.push(`${slot.time} (${noteError(e)})`);
+    }
+  }
+
+  const parts = [];
+  if (started.length) parts.push(`held ${ROLL_QTY}× each at ${started.join(', ')}`);
+  if (existed.length) parts.push(`already held ${existed.join(', ')}`);
+  if (missing.length) parts.push(`not listed: ${missing.join(', ')}`);
+  if (failed.length) parts.push(`couldn't start ${failed.join('; ')}`);
+  const skipNote = skipped.length ? ` (skipped closed ${skipped.join(', ')})` : '';
+  summary.push(`• ${label} → <b>${target}</b>${skipNote}: ${parts.join('; ') || 'nothing to do'}`);
+}
+
+// Run the daily roll for every card and post one summary to Omnia Ops.
+async function rollOnce(trigger = 'daily') {
+  const summary = [];
+  for (const cardKey of Object.keys(ROLL_TIMES)) {
+    try { await rollCard(cardKey, summary); }
+    catch (e) { summary.push(`• ${CARDS[cardKey].label}: ⚠️ ${noteError(e)}`); }
+  }
+  const text = `📅 <b>Daily roll</b>${trigger === 'manual' ? ' (manual)' : ''}\n${summary.join('\n')}`;
+  log(`📅 Daily roll (${trigger}): ${summary.join(' | ').replace(/<[^>]+>/g, '')}`);
+  tgNotifyJob({ space: null }, text); // old-rule audience = Omnia Ops + owner
+  return summary;
+}
+
+// Fires once per Rome day at/after ROLL_HOUR. S.rollLastRun (saved) stops a restart from
+// re-running it the same day; if the bot was down at the hour it runs when it comes back.
+function rollTick() {
+  if (!ROLL_ENABLED || !S.restored || S.stopping) return;
+  const now = romeNow();
+  const dayStr = now.slice(0, 10);
+  if (ROLL_SKIP_UNTIL && dayStr < ROLL_SKIP_UNTIL) return; // paused for a stretch, resumes on its own
+  if (Number(now.slice(11, 13)) < ROLL_HOUR) return;
+  if (S.rollLastRun === dayStr) return;
+  S.rollLastRun = dayStr;
+  saveState();
+  rollOnce('daily').catch((e) => log(`⚠️ Daily roll: ${errText(e)}`));
 }
 
 async function maintain() {
@@ -2358,9 +2865,25 @@ async function maintain() {
         }
         if (!cl && day.cl.length && !job.goneWarned) {
           job.goneWarned = true;
-          tgNotify(`⚠️ <b>${jobName(job)}</b>: the site no longer lists this time. Still hammering it; stop the hunt if it was removed.`);
+          tgNotifyJob(job, `⚠️ <b>${jobName(job)}</b>: the site no longer lists this time. Still hammering it; stop the hunt if it was removed.`);
         }
-        if (day.cm.length) job.cmSlots = mergeCm(job.cmSlots, day.cm);
+        // A new-rule hunt's Carcere is on another day: this day's list is not its own.
+        if (day.cm.length && !isNr(job)) job.cmSlots = mergeCm(job.cmSlots, day.cm);
+      }
+    }
+    // New-rule hunts: their Carcere choices again from what the site shows now, every 30 min.
+    for (const job of huntingJobs().filter((j) => isNr(j) && Date.now() - (j.cmAt || 0) > 30 * 60e3)) {
+      let fresh;
+      try { fresh = await nrCmSlots(job.date, job.clSlot.time, job.card || DEFAULT_CARD); } catch { continue; }
+      job.cmAt = Date.now();
+      if (job.state !== 'hunting' && job.state !== 'securing') continue;
+      if (fresh.length) {
+        job.cmSlots = fresh;
+        job.cmGoneWarned = false;
+      } else if (!job.cmGoneWarned) {
+        // Kept as they were: with none, every catch would be given back again.
+        job.cmGoneWarned = true;
+        log(`⚠️ ${jobName(job)}: the site shows no Carcere time ${NR_CM_MIN_H}h+ after it right now — keeping the earlier choices`);
       }
     }
     // Held carts too, so a re-hold, a top-up or a split never books on a dead id. Their
@@ -2370,10 +2893,10 @@ async function maintain() {
       let day;
       try { day = await fetchSlots(date, false, cardKey); } catch { continue; }
       for (const job of heldJobs().filter((j) => j.date === date && (j.card || DEFAULT_CARD) === cardKey)) {
-        if (applySlotIds(job, day.cl, day.cm) === 'gone' && !job.goneWarned) {
+        if (applySlotIds(job, day.cl, isNr(job) ? null : day.cm) === 'gone' && !job.goneWarned) {
           job.goneWarned = true;
           log(`⚠️ ${jobName(job)}: the site no longer lists this time`);
-          tgNotify(`⚠️ <b>${esc(jobName(job))}</b>: the site no longer lists this time. The cart is still held; re-holds and splits are paused while the time is missing.`);
+          tgNotifyJob(job, `⚠️ <b>${esc(jobName(job))}</b>: the site no longer lists this time. The cart is still held; re-holds and splits are paused while the time is missing.`);
         }
       }
     }
@@ -2385,10 +2908,27 @@ async function maintain() {
 // Held carts are kept alive by reading them, so the reads run in their own loop: nothing
 // else (slot checks, a slow calendar) can hold them up.
 let readingCarts = false;
+let readingSince = 0;
+// PILLAR 7 (Read-Lock) — the reads ARE the hold, so the sweep must never silently stall. The
+// re-entrancy flag skips a new sweep while one is running; if a sweep ever wedged (a promise
+// that never settles), the flag would stay true and every cart would stop being read until a
+// restart. So a stuck sweep is force-released after a hard ceiling (well under the 15-min
+// lease) and the next tick starts a fresh one. checkHeldJobs is itself bounded by per-read
+// timeouts, so this only ever trips on a genuine fault.
+const SWEEP_MAX_MS = 5 * 60e3;
 function keepCartsAlive() {
-  if (readingCarts || S.stopping) return;
+  if (S.stopping) return;
+  if (readingCarts) {
+    if (Date.now() - readingSince < SWEEP_MAX_MS) return;
+    log(`⚠️ Cart-read sweep has been running ${fmtDur(Date.now() - readingSince)} — forcing a fresh sweep (the reads are the hold)`);
+  }
   readingCarts = true;
-  checkHeldJobs().catch((e) => log(`⚠️ Cart check: ${errText(e)}`)).finally(() => { readingCarts = false; });
+  readingSince = Date.now();
+  const mine = readingSince;
+  checkHeldJobs().catch((e) => log(`⚠️ Cart check: ${errText(e)}`)).finally(() => {
+    // Only clear the flag if no newer sweep has taken over (avoids a late finish re-opening it).
+    if (readingSince === mine) readingCarts = false;
+  });
 }
 
 // Independent of the reads: a held cart that has gone too long without a successful read
@@ -2397,9 +2937,24 @@ function keepCartsAlive() {
 function watchHolds() {
   const failing = ['down', 'slow'].includes(health.siteState());
   for (const job of heldJobs()) {
-    if (job.busy || job.paying || !job.client) continue;
+    if (!job.client) continue;
+    // PILLAR 4 — a paying cart is NOT skipped here (that was the ghost: nothing watched it).
+    // Its lease cannot be refreshed while paying, so decide purely on time and re-secure
+    // before it lapses. busy/payClosedAt carts are already being handled elsewhere.
+    if (job.paying) {
+      if (job.busy || job.payClosedAt) continue;
+      const v = payVerdict({ left: holdLeft(job), payAge: Date.now() - job.paying });
+      if (v === 'resecure') resecurePayingCart(job).catch((e) => log(`⚠️ re-secure ${jobName(job)}: ${errText(e)}`));
+      else if (v === 'warn') warnPaySoon(job);
+      continue;
+    }
+    if (job.busy) continue;
     const left = holdLeft(job);
-    if (left > (failing ? 3 : 5) * 60e3) continue;
+    // PILLAR 2 (Read-Lock) — escalate with real margin. Reads are the hold now, so the
+    // emergency re-hold must start well before the cliff, not at the last 5 min: 8 min of
+    // buffer with the site up, 4 while it is failing (a failing-site re-hold frees nothing
+    // until the last moment anyway — see keepAlive).
+    if (left > (failing ? 4 : 8) * 60e3) continue;
     if (job.dueAt && job.dueAt - Date.now() < 10e3) continue; // a re-hold is already coming
     log(`🛟 ${jobName(job)}: no successful cart read for ${fmtDur(HOLD_TTL_MS - left)} — re-holding now`);
     scheduleKeepAlive(job, 1000);
@@ -2508,7 +3063,7 @@ function startCheckoutProxy() {
             if (back || proxyRes.statusCode >= 400) {
               log(`ℹ️ ${jobName(job)}: pay form was not accepted (${back ? 'sent back to the form' : `HTTP ${proxyRes.statusCode}`})`);
               resumeReholds(job);
-              if (!back) tgNotify(`⚠️ <b>${jobName(job)}</b>: the site rejected the pay form (HTTP ${proxyRes.statusCode}).\nOpen the cart again with 🛒 and retry; the tickets are still held.`);
+              if (!back) tgNotifyJob(job, `⚠️ <b>${jobName(job)}</b>: the site rejected the pay form (HTTP ${proxyRes.statusCode}).\nOpen the cart again with 🛒 and retry; the tickets are still held.`);
             } else {
               announcePayStarted(job);
               // Nexi redirect: serve an interstitial that opens Nexi and polls for success.
@@ -2620,10 +3175,11 @@ function startAdmin() {
       const q = (k) => u.searchParams.get(k) || '';
       if (u.pathname === '/jobs') {
         return send(200, liveJobs().map((j) => ({
-          id: j.id, date: j.date, time: j.clSlot.time, qty: j.qty, have: j.have, state: j.state, tries: j.attempts,
+          id: j.id, date: j.date, time: j.clSlot.time, card: j.card, qty: j.qty, have: j.have, state: j.state, tries: j.attempts,
           heldAt: j.heldAt || null, cartReadAt: j.client?.cartReadAt || null, codes: j.codes, token: j.token,
           // A re-hold or split in flight; the deploy waits until no job is busy or securing.
           busy: !!(j.busy || j.splitting), paying: !!j.paying,
+          ...(isNr(j) ? { rule: 'nr', cm: j.cmSlot ? `${slotDate(j.cmSlot)} ${j.cmSlot.time}` : null, cmId: j.cmSlot?.id || null } : {}),
         })));
       }
       if (u.pathname === '/site') {
@@ -2640,15 +3196,17 @@ function startAdmin() {
         const date = q('date');
         const time = q('time');
         const qty = Number(q('qty') || MAX_QTY);
+        const cardKey = CARDS[q('card')] ? q('card') : DEFAULT_CARD;
+        const quiet = q('quiet') === '1';
         if (!/^\d{4}-\d\d-\d\d$/.test(date) || !/^\d\d:\d\d$/.test(time) || !(qty >= 1 && qty <= MAX_QTY)) {
           return send(400, { error: 'expected date=YYYY-MM-DD, time=HH:MM, qty=1-7' });
         }
-        if (liveJobs().some((j) => j.date === date && j.clSlot.time === time)) {
+        if (liveJobs().some((j) => j.date === date && j.clSlot.time === time && (j.card || DEFAULT_CARD) === cardKey)) {
           return send(409, { error: 'a job for this slot already exists' });
         }
-        const { slot } = await findSlot(date, time);
+        const { slot } = await findSlot(date, time, cardKey);
         if (!slot) return send(404, { error: 'the site does not list this time' });
-        const job = await startJob(date, slot, qty);
+        const job = await startJob(date, slot, qty, cardKey, { space: q('rule') === 'nr' ? 'nr' : null, quiet });
         return send(200, { id: job.id });
       }
       if (u.pathname === '/stop') {
@@ -2657,11 +3215,34 @@ function startAdmin() {
         await stopJob(job);
         return send(200, { stopped: job.id });
       }
+      if (u.pathname === '/keep') {
+        // Stop stacking (hunting the rest) but KEEP the seats already held — the admin
+        // equivalent of the Telegram "🏁 Keep N" button, so a futile stack that is only
+        // burning proxy traffic on seats that are gone can be stopped without releasing
+        // anything. Never touches held codes.
+        const job = S.jobs.find((j) => j.id === Number(q('id')) && j.state !== 'done');
+        if (!job) return send(404, { error: 'no such job' });
+        if (job.state !== 'held' || job.have >= job.qty) {
+          return send(409, { error: `not stacking (state ${job.state}, ${job.have}/${job.qty})` });
+        }
+        const was = job.qty;
+        job.qty = job.have;
+        await job.topping;
+        await withCart(job, () => cleanCart(job)).catch(() => {});
+        saveState();
+        log(`🏁 ${jobName(job)}: stacking stopped via admin at ${tickets(job.have)} (was targeting ${was})`);
+        editJobMsgs(job, heldText(job), heldKb(job));
+        return send(200, { kept: job.have, id: job.id });
+      }
       if (u.pathname === '/split') {
         const job = S.jobs.find((j) => j.id === Number(q('id')) && j.state !== 'done');
         if (!job) return send(404, { error: 'no such job' });
         const r = await splitJob(job, Number(q('n')), null);
         return send(r.error ? 409 : 200, r.error ? r : { part: r.part.id, kept: job.id });
+      }
+      if (u.pathname === '/roll') {
+        const summary = await rollOnce('manual');
+        return send(200, { ran: true, summary: summary.map((s) => s.replace(/<[^>]+>/g, '')) });
       }
       send(404, { error: 'not found' });
     } catch (e) {
@@ -2711,17 +3292,17 @@ function startTunnel() {
 }
 
 // ── Markers shared by CLI and Telegram ─────────────────
-function dayMarks(date, cardKey = DEFAULT_CARD) {
-  const jobs = liveJobs().filter((j) => j.date === date && (j.card || DEFAULT_CARD) === cardKey);
+function dayMarks(date, cardKey = DEFAULT_CARD, chatId = null) {
+  const jobs = seenBy(chatId, liveJobs()).filter((j) => j.date === date && (j.card || DEFAULT_CARD) === cardKey);
   const held = jobs.filter((j) => j.state === 'held').length;
   const hunting = jobs.length - held;
   return `${calAt(cardKey) && !excludedFor(cardKey).has(date) ? ' 🟢' : ''}${hunting ? ` 🎯${hunting}` : ''}${held ? ` ✅${held}` : ''}`;
 }
 
-function slotMarks(date, clSlot, cmSlots, cardKey = DEFAULT_CARD) {
+function slotMarks(date, clSlot, cmSlots, cardKey = DEFAULT_CARD, chatId = null) {
   if (isPast(date, clSlot.time)) return ' ⌛';
-  if (!cmCandidates(cmSlots, clSlot).length) return ' ⛔';
-  const jobs = liveJobs().filter((j) => j.date === date && j.clSlot.time === clSlot.time && (j.card || DEFAULT_CARD) === cardKey);
+  if (!S.nrChats.has(chatId) && !cmCandidates(cmSlots, clSlot).length) return ' ⛔';
+  const jobs = seenBy(chatId, liveJobs()).filter((j) => j.date === date && j.clSlot.time === clSlot.time && (j.card || DEFAULT_CARD) === cardKey);
   const held = jobs.filter((j) => j.state === 'held').length;
   const hunting = jobs.length - held;
   return `${hunting ? ' 🎯' : ''}${held ? ' ✅' : ''}`;
@@ -2817,13 +3398,18 @@ async function cliJobs() {
 // ── Telegram Menu ──────────────────────────────────────
 const PER_PAGE = 15;
 
-function mainMenuText() {
-  return `🎯 <b>Omnia Sniper</b>\n🎯 ${huntingJobs().length} hunting · ✅ ${heldJobs().length} held`;
+// What a chat sees: its own space's jobs (the owner's private chat sees all).
+const seenBy = (chatId, jobs) => (chatId == null ? jobs : jobs.filter((j) => canSee(chatId, j)));
+
+function mainMenuText(chatId = null) {
+  const nr = S.nrChats.has(chatId);
+  return `🎯 <b>Omnia Sniper${nr ? ' · New Rule' : ''}</b>\n🎯 ${seenBy(chatId, huntingJobs()).length} hunting · ✅ ${seenBy(chatId, heldJobs()).length} held` +
+    `${nr ? `\n⛓️ New rule: the Carcere is booked ${NR_CM_MIN_H}h+ after the Colosseo, on a later day the site shows` : ''}`;
 }
 
-function mainMenuKb() {
+function mainMenuKb(chatId = null) {
   return { inline_keyboard: [
-    [{ text: '🎫 New hunt', callback_data: 'cards' }, { text: `🎯 Jobs (${liveJobs().length})`, callback_data: 'jobs' }],
+    [{ text: '🎫 New hunt', callback_data: 'cards' }, { text: `🎯 Jobs (${seenBy(chatId, liveJobs()).length})`, callback_data: 'jobs' }],
     [{ text: '📊 Consumption', callback_data: 'cons' }, { text: '🌐 Site status', callback_data: 'site' }],
   ] };
 }
@@ -2946,13 +3532,13 @@ function cardsKb() {
   ] };
 }
 
-function datesKb(page, cardKey = DEFAULT_CARD) {
+function datesKb(page, cardKey = DEFAULT_CARD, chatId = null) {
   const days = upcomingDays();
   const start = page * PER_PAGE;
   const slice = days.slice(start, start + PER_PAGE);
   const rows = [];
   for (let i = 0; i < slice.length; i += 3) {
-    rows.push(slice.slice(i, i + 3).map((d) => ({ text: d.slice(5) + dayMarks(d, cardKey), callback_data: `d_${d}` })));
+    rows.push(slice.slice(i, i + 3).map((d) => ({ text: d.slice(5) + dayMarks(d, cardKey, chatId), callback_data: `d_${d}` })));
   }
   const nav = [];
   if (page > 0) nav.push({ text: '◀', callback_data: `dates_${page - 1}` });
@@ -2974,11 +3560,11 @@ const withTimeout = (p, ms) => Promise.race([
   p, new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out after ${Math.round(ms / 1000)}s`)), ms)),
 ]);
 
-function slotsKb(date, day, cardKey = DEFAULT_CARD) {
+function slotsKb(date, day, cardKey = DEFAULT_CARD, chatId = null) {
   const rows = [];
   for (let i = 0; i < day.cl.length; i += 3) {
     rows.push(day.cl.slice(i, i + 3).map((s) => ({
-      text: `${openMark(day, s)}${s.time}${slotMarks(date, s, day.cm, cardKey)}`, callback_data: `s_${date}_${s.time}`,
+      text: `${openMark(day, s)}${s.time}${slotMarks(date, s, day.cm, cardKey, chatId)}`, callback_data: `s_${date}_${s.time}`,
     })));
   }
   rows.push([{ text: '🔙 Dates', callback_data: `dates_${datesPage(date)}` }]);
@@ -2994,16 +3580,16 @@ function qtyKb(date, time) {
   ] };
 }
 
-const jobsOf = (cardKey) => liveJobs().filter((j) => (j.card || DEFAULT_CARD) === cardKey);
+const jobsOf = (cardKey, chatId = null) => seenBy(chatId, liveJobs()).filter((j) => (j.card || DEFAULT_CARD) === cardKey);
 // Telegram shows at most 100 buttons in one message and silently drops the rest, and a
 // held job takes up to 5, so the list is split into pages. The page shown last for each
-// card is remembered, so a button pressed on page 2 brings the list back on page 2.
+// card (per chat) is remembered, so a button pressed on page 2 brings the list back on page 2.
 const JOBS_PAGE = 15;
 const jobsPage = {};
-const jobsPages = (cardKey) => Math.max(1, Math.ceil(jobsOf(cardKey).length / JOBS_PAGE));
-const pageOf = (cardKey) => Math.min(jobsPage[cardKey] || 0, jobsPages(cardKey) - 1);
-const jobsText = (cardKey = DEFAULT_CARD) => {
-  const n = jobsOf(cardKey).length; const pages = jobsPages(cardKey); const p = pageOf(cardKey);
+const jobsPages = (cardKey, chatId) => Math.max(1, Math.ceil(jobsOf(cardKey, chatId).length / JOBS_PAGE));
+const pageOf = (cardKey, chatId) => Math.min(jobsPage[`${chatId}|${cardKey}`] || 0, jobsPages(cardKey, chatId) - 1);
+const jobsText = (cardKey = DEFAULT_CARD, chatId = null) => {
+  const n = jobsOf(cardKey, chatId).length; const pages = jobsPages(cardKey, chatId); const p = pageOf(cardKey, chatId);
   const range = pages > 1 ? ` · ${p * JOBS_PAGE + 1}–${Math.min(n, (p + 1) * JOBS_PAGE)} of ${n} (page ${p + 1}/${pages})` : '';
   return `🎯 <b>Jobs · ${CARDS[cardKey].label}</b>${range}\n🎯 hunting · 🟡 stacking · ✅ held\n🏁 N = keep the N caught, stop hunting the rest`;
 };
@@ -3013,10 +3599,10 @@ function jobsCardsText() {
   return '🎯 <b>Jobs</b>\nPick a card to see its hunts and holds.';
 }
 
-function jobsCardsKb() {
+function jobsCardsKb(chatId = null) {
   return { inline_keyboard: [
     ...Object.values(CARDS).map((c) => {
-      const n = jobsOf(c.key).length;
+      const n = jobsOf(c.key, chatId).length;
       return [{ text: `🎫 ${c.label} (${n})`, callback_data: `jobsk_${c.key}` }];
     }),
     [{ text: '🔙 Menu', callback_data: 'menu' }],
@@ -3025,13 +3611,13 @@ function jobsCardsKb() {
 
 // Telegram gives every button in a row the same width, so each job gets a full-width
 // row for its details and a second row for its buttons. Soonest slot first.
-function jobsKb(cardKey = DEFAULT_CARD) {
+function jobsKb(cardKey = DEFAULT_CARD, chatId = null) {
   const when = (j) => `${j.date} ${j.clSlot.time}`;
-  const p = pageOf(cardKey); const pages = jobsPages(cardKey);
-  const rows = [...jobsOf(cardKey)].sort((a, b) => when(a).localeCompare(when(b)) || a.id - b.id)
+  const p = pageOf(cardKey, chatId); const pages = jobsPages(cardKey, chatId);
+  const rows = [...jobsOf(cardKey, chatId)].sort((a, b) => when(a).localeCompare(when(b)) || a.id - b.id)
     .slice(p * JOBS_PAGE, (p + 1) * JOBS_PAGE).flatMap((j) => (j.state === 'held'
     ? [
-      [{ text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} · 🎟 ${j.have < j.qty ? `${j.have}/${j.qty}` : j.have} tickets · 📌 ${coGroupOf(j) ? coTitle(j.coGroup) : 'none'}`, callback_data: 'noop' }],
+      [{ text: `${j.have < j.qty ? '🟡' : '✅'} ${j.date.slice(5)} ${j.clSlot.time} · 🎟 ${j.have < j.qty ? `${j.have}/${j.qty}` : j.have} tickets${isNr(j) ? ` · ⛓️ ${nrCmLabel(j).slice(5)}` : ''} · 📌 ${coGroupOf(j) ? coTitle(j.coGroup) : 'none'}`, callback_data: 'noop' }],
       [
         // Settle for what is caught: stop stacking, keep holding, the row turns green.
         ...(j.have < j.qty ? [{ text: `🏁 Keep ${j.have}`, callback_data: `fin_${j.id}` }] : []),
@@ -3107,7 +3693,7 @@ async function showDates(chatId, page) {
   }
   await tgEdit(chatId,
     `📅 <b>${CARDS[cardKey].label}</b> — all days (next ${SCAN_DAYS})\n🟢 the site shows availability · no mark = sold out or closed, still huntable`,
-    datesKb(page, cardKey));
+    datesKb(page, cardKey, chatId));
 }
 
 async function showDay(chatId, date) {
@@ -3128,8 +3714,10 @@ async function showDay(chatId, date) {
     (seatsFresh(day)
       ? `🟢3 = 3 seats free right now (${MAX_QTY}+ = ${MAX_QTY} or more), as of ${new Date(day.freeAt).toTimeString().slice(0, 8)}\n`
       : '🟢 has a free seat right now · counting seats…\n') +
-    `⛔ no Carcere time ${CM_GAP_MIN}+ min before · ⌛ passed`,
-    slotsKb(date, day, cardKey));
+    (S.nrChats.has(chatId)
+      ? `⛓️ New rule: the Carcere goes on a later day (${NR_CM_MIN_H}h+ after), checked when the hunt starts · ⌛ passed`
+      : `⛔ no Carcere time ${CM_GAP_MIN}+ min before · ⌛ passed`),
+    slotsKb(date, day, cardKey, chatId));
   await render();
   if (seatsFresh(day)) return;
   // Count the seats, then show them — unless the user has moved on to another screen.
@@ -3147,7 +3735,8 @@ function coPickerView(job) {
   const rows = [[{ text: `🛒 All ${n}`, callback_data: `coall_${job.id}` }]];
   for (let i = 0; i < part.length; i += 3) rows.push(part.slice(i, i + 3));
   return {
-    text: `🛒 <b>Checkout</b> — ${job.date} ${job.clSlot.time} · ${tickets(n)}\nHow many tickets do you want to pay now?`,
+    text: `🛒 <b>Checkout</b> — ${job.date} ${job.clSlot.time} · ${tickets(n)}\n` +
+      `${isNr(job) ? `⛓️ Carcere on ${nrCmLabel(job)}\n` : ''}How many tickets do you want to pay now?`,
     kb: { inline_keyboard: rows },
   };
 }
@@ -3179,7 +3768,8 @@ async function coPickAction(act, id, n, chatId, msgId) {
   const rest = job.have - n;
   if (act === 'sp') {
     await edit(
-      `✂️ <b>Split ${job.have} → ${n} to pay + ${rest} kept?</b>\n📅 ${job.date} · 🏛️ ${job.clSlot.time}\n\n` +
+      `✂️ <b>Split ${job.have} → ${n} to pay + ${rest} kept?</b>\n📅 ${job.date} · 🏛️ ${job.clSlot.time}\n` +
+      `${isNr(job) ? `⛓️ Both carts keep the Carcere on ${nrCmLabel(job)}\n` : ''}\n` +
       'The site cannot shrink a cart, so the bot frees it and books it again at once as two carts, ' +
       'exactly like an hourly re-hold (the seats are free for about a second).\n' +
       `• ${tickets(n)} → a new cart; its checkout link comes here\n• ${tickets(rest)} → stay held in this job`,
@@ -3209,7 +3799,8 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
   if (act === 'co') {
     const text = job.state !== 'held' ? '♻️ The bot is re-catching these tickets right now. Try again in a few seconds.'
       : proxyHost.startsWith('localhost') ? '⏳ The checkout link is not ready yet. Try again in a few seconds.'
-        : `🛒 <b>Checkout</b>\n📅 ${job.date} | ${job.clSlot.time} · ${tickets(job.have)}${job.have < job.qty ? ` of ${job.qty} so far` : ''}\n${checkoutTiming(job)}\n\n👉 <a href="${checkoutLink(job)}">Open Cart</a>`;
+        : `🛒 <b>Checkout</b>\n📅 ${job.date} | ${job.clSlot.time} · ${tickets(job.have)}${job.have < job.qty ? ` of ${job.qty} so far` : ''}\n` +
+          `${isNr(job) ? `⛓️ Carcere on ${nrCmLabel(job)} (a later day)\n` : ''}${checkoutTiming(job)}\n\n👉 <a href="${checkoutLink(job)}">Open Cart</a>`;
     // No preview: Telegram would fetch the private cart link to build one.
     await tgSend('sendMessage', { chat_id: chatId, parse_mode: 'HTML', text, link_preview_options: { is_disabled: true } }, { ui: true });
     return;
@@ -3233,11 +3824,11 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
     log(`🏁 ${jobName(job)}: stacking stopped by the user at ${tickets(job.have)}`);
     editJobMsgs(job, heldText(job), heldKb(job));
     // From the jobs list just show the row turned green; the job message also hands over the link.
-    if (fromMenu) return tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
+    if (fromMenu) return tgEdit(chatId, jobsText(job.card || DEFAULT_CARD, chatId), jobsKb(job.card || DEFAULT_CARD, chatId));
     return jobAction('co', job, chatId, msgId, fromMenu);
   }
   if (act === 'keep') {
-    if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
+    if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD, chatId), jobsKb(job.card || DEFAULT_CARD, chatId));
     else await setButtons(ownMsg ? (job.state === 'held' ? heldKb(job) : stopKb(job)) : payKb(job));
     return;
   }
@@ -3259,7 +3850,7 @@ async function jobAction(act, job, chatId, msgId, fromMenu) {
   } else {
     await stopJob(job);
   }
-  if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD), jobsKb(job.card || DEFAULT_CARD));
+  if (fromMenu) await tgEdit(chatId, jobsText(job.card || DEFAULT_CARD, chatId), jobsKb(job.card || DEFAULT_CARD, chatId));
 }
 
 // ── Checkout-only groups ───────────────────────────────
@@ -3297,7 +3888,7 @@ function coDayText(off, chatId) {
 
 function coDayKb(off, chatId) {
   const rows = coJobs(romeDay(off), chatId).map((j) => [{
-    text: `🛒 ${j.clSlot.time} · ${cardShort(j)} · 🎟 ${tickets(j.have)}`, callback_data: `cco_${j.id}`,
+    text: `🛒 ${j.clSlot.time} · ${cardShort(j)} · 🎟 ${tickets(j.have)}${isNr(j) ? ` · Carcere ${nrCmLabel(j).slice(5)}` : ''}`, callback_data: `cco_${j.id}`,
   }]);
   rows.push([
     ...CO_DAYS.filter((x) => x.off !== off).map((x) => ({ text: `📅 ${x.label}`, callback_data: `cod_${x.off}` })),
@@ -3315,6 +3906,7 @@ async function setCoCommands(chatId) {
 
 async function makeCoChat(chatId, title) {
   S.chats.delete(chatId);
+  S.nrChats.delete(chatId);
   S.coChats.add(chatId);
   if (title) S.coTitles[chatId] = title;
   delete S.menuMsgs[chatId];
@@ -3375,10 +3967,10 @@ function sendToView(job) {
   const rows = [...S.coChats].map((c) => [{
     text: `${c === now ? '✅ ' : ''}📤 Send to ${coTitle(c)}`, callback_data: `sndto_${job.id}_${c}`,
   }]);
-  rows.push([{ text: `${now ? '' : '✅ '}🚫 Remove from group (Omnia Ops only)`, callback_data: `sndto_${job.id}_0` }]);
+  rows.push([{ text: `${now ? '' : '✅ '}🚫 Remove from group (${homeName(job)} only)`, callback_data: `sndto_${job.id}_0` }]);
   return {
     text: `📤 <b>Send to a checkout group</b> — ${job.date} ${job.clSlot.time} · ${tickets(job.have || job.qty)}\n` +
-      `Now: ${now ? `<b>${esc(coTitle(now))}</b>` : 'not registered (Omnia Ops only)'}`,
+      `Now: ${now ? `<b>${esc(coTitle(now))}</b>` : `not registered (${homeName(job)} only)`}`,
     kb: { inline_keyboard: rows },
   };
 }
@@ -3406,7 +3998,7 @@ async function sendToAction(id, target, chatId, msgId) {
   saveState();
   log(`📤 ${jobName(job)}: ${before ? coTitle(before) : 'no group'} → ${target ? coTitle(target) : 'no group'}`);
   await edit(target ? `📤 ${name}\n✅ Registered to <b>${esc(coTitle(target))}</b>${before ? ` (moved from ${esc(coTitle(before))})` : ''}`
-    : `📤 ${name}\n🚫 Removed from ${esc(coTitle(before))} — Omnia Ops only now`);
+    : `📤 ${name}\n🚫 Removed from ${esc(coTitle(before))} — ${homeName(job)} only now`);
   if (job.state === 'held' && job.msgs.length) editJobMsgs(job, heldText(job), heldKb(job));
   // The group is not told: the cart just shows up in its /today, /tomorrow and
   // /after_tomorrow lists.
@@ -3428,6 +4020,14 @@ async function handleCallback(q) {
   const msgId = q.message.message_id;
   const fromMenu = msgId === S.menuMsgs[chatId];
 
+  // A cart of the other space (Omnia Ops vs Omnia New Rule) is never touched from here.
+  const idm = d.match(/^(?:co|coall|cosp|cospok|snd|sndto|paid|paidok|rel|relok|keep|stop|resume|fin)_(\d+)/);
+  const other = idm && S.jobs.find((j) => j.id === Number(idm[1]) && !canSee(chatId, j));
+  if (other) {
+    await tgSend('sendMessage', { chat_id: chatId, text: `⚪ That cart belongs to ${homeName(other)}. Nothing was changed.` }, { ui: true }).catch(() => {});
+    return;
+  }
+
   // 🛒 on a full cart of 2+ tickets first asks how many of them to pay now.
   let cp;
   if ((cp = d.match(/^co_(\d+)$/))) {
@@ -3442,14 +4042,14 @@ async function handleCallback(q) {
   if (jb) {
     const job = S.jobs.find((j) => j.id === Number(jb[2]) && j.state !== 'done');
     if (job) return jobAction(jb[1], job, chatId, msgId, fromMenu);
-    if (fromMenu) return tgEdit(chatId, jobsCardsText(), jobsCardsKb());
+    if (fromMenu) return tgEdit(chatId, jobsCardsText(), jobsCardsKb(chatId));
     await tgSend('editMessageText', { chat_id: chatId, message_id: msgId, text: '⚪ This job is no longer active.' }, { ui: true }).catch(() => {});
     return;
   }
 
   let m;
   if (d === 'menu') {
-    await tgEdit(chatId, mainMenuText(), mainMenuKb());
+    await tgEdit(chatId, mainMenuText(chatId), mainMenuKb(chatId));
   } else if (d === 'cards') {
     await tgEdit(chatId, '🎫 <b>Pick a card</b>', cardsKb());
   } else if ((m = d.match(/^card_(\w+)$/)) && CARDS[m[1]]) {
@@ -3470,7 +4070,8 @@ async function handleCallback(q) {
     const { day, slot } = found;
     const no = !slot ? 'The site no longer lists this time'
       : isPast(date, time) ? `${time} has already passed`
-        : !cmCandidates(day.cm, slot).length ? `${time} can't be paired: no Carcere time ${CM_GAP_MIN}+ min before it` : '';
+        // New rule: the Carcere is on a later day, checked when the hunt starts.
+        : !S.nrChats.has(chatId) && !cmCandidates(day.cm, slot).length ? `${time} can't be paired: no Carcere time ${CM_GAP_MIN}+ min before it` : '';
     if (no) { await tgEdit(chatId, `⛔ ${no}`, backKb(`d_${date}`)); return; }
     const n = seatsFresh(day) ? day.free.get(time) || 0 : null;
     const seats = n == null ? ''
@@ -3489,17 +4090,17 @@ async function handleCallback(q) {
     try {
       const { slot } = await findSlot(date, time, cardKey);
       if (!slot) throw new Error('The site no longer lists this time');
-      await startJob(date, slot, qty, cardKey);
+      await startJob(date, slot, qty, cardKey, { space: S.nrChats.has(chatId) ? 'nr' : null });
     } catch (e) {
       await tgEdit(chatId, `⚠️ Could not start: ${esc(noteError(e))}`, backKb(`d_${date}`));
       return;
     }
     await showDay(chatId, date);
   } else if (d === 'jobs') {
-    await tgEdit(chatId, jobsCardsText(), jobsCardsKb());
+    await tgEdit(chatId, jobsCardsText(), jobsCardsKb(chatId));
   } else if ((m = d.match(/^jobsk_([a-z]+)(?:_(\d+))?$/)) && CARDS[m[1]]) {
-    jobsPage[m[1]] = Number(m[2] || 0);
-    await tgEdit(chatId, jobsText(m[1]), jobsKb(m[1]));
+    jobsPage[`${chatId}|${m[1]}`] = Number(m[2] || 0);
+    await tgEdit(chatId, jobsText(m[1], chatId), jobsKb(m[1], chatId));
   } else if (d === 'cons') {
     await refreshEvomiBalance();
     await tgEdit(chatId, consumptionText(), consumptionKb());
@@ -3508,7 +4109,7 @@ async function handleCallback(q) {
   } else if (d === 'ref') {
     // The Refresh calendar button is gone (the calendar refreshes itself every 20 min);
     // a tap on an old menu message just shows the menu.
-    await tgEdit(chatId, mainMenuText(), mainMenuKb());
+    await tgEdit(chatId, mainMenuText(chatId), mainMenuKb(chatId));
   }
 }
 
@@ -3519,6 +4120,27 @@ async function handleCommand(msg) {
   // Only the owner can turn a group into a checkout-only one, and never their own chat.
   if (cmd === '/checkout_group' && S.owner && msg.from?.id === S.owner && chatId !== S.owner) {
     if (!S.coChats.has(chatId)) await makeCoChat(chatId, msg.chat.title);
+    return;
+  }
+  // Only the owner makes a group a "new rule" group, never a checkout group or their own chat.
+  if (cmd === '/new_rule_group' && S.owner && msg.from?.id === S.owner && chatId !== S.owner) {
+    if (S.coChats.has(chatId)) {
+      await tgSend('sendMessage', { chat_id: chatId, text: '⚠️ This is a checkout group; it cannot become a New Rule group.' }, { ui: true }).catch(() => {});
+      return;
+    }
+    if (!S.nrChats.has(chatId)) {
+      // Its own carts start fresh: a group that was Omnia Ops-like stops seeing those carts.
+      S.chats.add(chatId);
+      S.nrChats.add(chatId);
+      saveState();
+      log(`⛓️ Chat ${chatId}${msg.chat.title ? ` "${msg.chat.title}"` : ''} is now a New Rule group`);
+    }
+    S.menuMsgs[chatId] = null;
+    await tgSend('sendMessage', {
+      chat_id: chatId, parse_mode: 'HTML',
+      text: `⛓️ <b>New Rule group</b>\nHunts started here book the Colosseo on the chosen day and the Carcere ${NR_CM_MIN_H}h+ later, on a day the site shows. Only these carts are shown here; Omnia Ops keeps its own.`,
+    }, { ui: true }).catch(() => {});
+    await tgEdit(chatId, mainMenuText(chatId), mainMenuKb(chatId));
     return;
   }
   if (S.coChats.has(chatId)) {
@@ -3540,10 +4162,10 @@ async function handleCommand(msg) {
   S.menuSeq[chatId] = (S.menuSeq[chatId] || 0) + 1;
   if (cmd === '/start' || cmd === '/menu') {
     S.menuMsgs[chatId] = null;
-    await tgEdit(chatId, mainMenuText(), mainMenuKb());
+    await tgEdit(chatId, mainMenuText(chatId), mainMenuKb(chatId));
   } else if (cmd === '/jobs' || cmd === '/holds') {
     S.menuMsgs[chatId] = null;
-    await tgEdit(chatId, jobsCardsText(), jobsCardsKb());
+    await tgEdit(chatId, jobsCardsText(), jobsCardsKb(chatId));
   } else if (cmd === '/usage' || cmd === '/consumption') {
     S.menuMsgs[chatId] = null;
     await refreshEvomiBalance();
@@ -3552,7 +4174,7 @@ async function handleCommand(msg) {
     S.menuMsgs[chatId] = null;
     await tgEdit(chatId, '⏳ Refreshing...', { inline_keyboard: [] });
     await refreshCalendar().catch((e) => log(`⚠️ Calendar: ${errText(e)}`));
-    await tgEdit(chatId, mainMenuText(), mainMenuKb());
+    await tgEdit(chatId, mainMenuText(chatId), mainMenuKb(chatId));
   }
 }
 
@@ -3604,6 +4226,7 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
   if (PROXY) log(`Proxy: ${PROXY.split('@')[1] || PROXY} (new IP per session)`);
   else log('No proxy — direct mode');
   log(`Up to ${WORKERS} requests in flight, shared by all hunts${GAP_MS ? `, ${GAP_MS}ms gap` : ''}; ` +
+    `bookings capped at ${SITE_BOOK_RATE}/s (burst ${SITE_BOOK_BURST}), re-holds/stacking before fresh hunts; cart ceiling ${MAX_HELD}; ` +
     `held carts kept alive by reading them every minute, safety re-hold every ${Math.round(KEEPALIVE_MS / 60e3)} min`);
 
   startCheckoutProxy();
@@ -3632,11 +4255,23 @@ process.on('unhandledRejection', (e) => log(`⚠️ Unhandled: ${errText(e)}`));
     else if (!wasOpen && health.H.open) log(`🌐 Site ${health.H.open.worst === 'down' ? 'DOWN' : 'slow'} — incident started`);
   }, 5000);
   setInterval(() => maintain().catch((e) => log(`⚠️ Maintenance: ${errText(e)}`)), 60e3);
+  if (ROLL_ENABLED) {
+    // First-ever start (no saved rollLastRun): skip any catch-up roll today and begin at the
+    // next ROLL_HOUR, so a deploy never triggers a surprise booking burst. A normal restart
+    // keeps its saved value (yesterday's, if a day was missed → it still rolls on catch-up).
+    if (!S.rollLastRun) { S.rollLastRun = romeNow().slice(0, 10); saveState(); }
+    log(`📅 Daily rolling hold on: extends each Omnia-Ops chain one open day at ${String(ROLL_HOUR).padStart(2, '0')}:00 Rome, ${ROLL_QTY}× per time (first roll at the next ${String(ROLL_HOUR).padStart(2, '0')}:00)` +
+      (ROLL_SKIP_UNTIL ? ` — PAUSED until ${ROLL_SKIP_UNTIL}` : ''));
+    setInterval(rollTick, ROLL_TICK_MS);
+  }
   scanCm().catch((e) => log(`⚠️ Carcere scan: ${errText(e)}`));
   setInterval(() => scanCm().catch((e) => log(`⚠️ Carcere scan: ${errText(e)}`)), 30 * 60e3);
   const diskTick = () => { try { checkDisk(); } catch (e) { log(`⚠️ Disk check: ${errText(e)}`); } };
   diskTick();
   setInterval(diskTick, 60e3);
+  if (SALES_URL) log('📊 Sales sheet on');
+  flushSales().catch(() => {});
+  setInterval(() => flushSales().catch(() => {}), 3 * 60e3);
   // Keep each card's scout session alive and its calendar fresh (opening a session takes
   // ~7s), so the menu never has to do it while the user waits. Runs under CALENDAR_MAX_MS.
   setInterval(() => {
